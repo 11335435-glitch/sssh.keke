@@ -19,7 +19,8 @@ import {
   Edit3,
   Trash2,
   Users,
-  Filter
+  Filter,
+  Calendar
 } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
@@ -30,6 +31,7 @@ import {
   addDoc,
   updateDoc,
   deleteDoc,
+  setDoc,
   onSnapshot
 } from 'firebase/firestore';
 
@@ -63,6 +65,9 @@ const auth = app ? getAuth(app) : null;
 const db = app ? getFirestore(app) : null;
 const appId = typeof __app_id !== 'undefined' ? __app_id : 'keke-sssh-prod';
 
+// 預設學期選項（已加入 115-2 與 115-1，且管理員後台可隨時新增修改）
+const DEFAULT_SEMESTERS = ['115-2', '115-1', '114-2', '114-1', '113-2', '113-1'];
+
 // 已清空假課程，預設為空陣列，等待你或同學新增松山高中真實課程
 const INITIAL_COURSES = [];
 
@@ -72,6 +77,7 @@ export default function App() {
   // 連線與資料庫狀態
   const [user, setUser] = useState(null);
   const [courses, setCourses] = useState([]);
+  const [semesters, setSemesters] = useState(DEFAULT_SEMESTERS);
   const [isLoading, setIsLoading] = useState(true);
   const isCloudConnected = Boolean(db && user);
 
@@ -85,6 +91,8 @@ export default function App() {
   const [isAdmin, setIsAdmin] = useState(false);
   const [isAdminLoginOpen, setIsAdminLoginOpen] = useState(false);
   const [adminInputPassword, setAdminInputPassword] = useState('');
+  const [isSemesterModalOpen, setIsSemesterModalOpen] = useState(false);
+  const [newSemesterInput, setNewSemesterInput] = useState('');
 
   // 彈窗狀態
   const [isContributeOpen, setIsContributeOpen] = useState(false);
@@ -99,7 +107,7 @@ export default function App() {
     courseId: '',
     teacherChoice: '',
     customTeacher: '',
-    semester: '114-1',
+    semester: DEFAULT_SEMESTERS[0],
     grade: '高二',
     author: '',
     comment: ''
@@ -148,7 +156,7 @@ export default function App() {
     return [];
   };
 
-  // 1. 背景自動匿名連線與即時同步課程清單
+  // 1. 背景自動匿名連線與即時同步課程清單、學期設定
   useEffect(() => {
     if (!auth || !db) {
       try {
@@ -158,6 +166,10 @@ export default function App() {
         } else {
           setCourses(INITIAL_COURSES);
         }
+        const savedSemesters = localStorage.getItem('keke_sssh_local_semesters');
+        if (savedSemesters) {
+          setSemesters(JSON.parse(savedSemesters));
+        }
       } catch {
         setCourses(INITIAL_COURSES);
       }
@@ -166,6 +178,7 @@ export default function App() {
     }
 
     let unsubscribeCourses = null;
+    let unsubscribeSettings = null;
 
     const initApp = async () => {
       try {
@@ -203,11 +216,26 @@ export default function App() {
           setIsLoading(false);
         }
       );
+
+      // 監聽全校共用的學期選項設定
+      const settingsDoc = doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'general');
+      unsubscribeSettings = onSnapshot(
+        settingsDoc,
+        (docSnap) => {
+          if (docSnap.exists() && Array.isArray(docSnap.data().semesters) && docSnap.data().semesters.length > 0) {
+            setSemesters(docSnap.data().semesters);
+          }
+        },
+        (error) => {
+          console.error('讀取學期設定失敗:', error);
+        }
+      );
     });
 
     return () => {
       unsubscribeAuth();
       if (unsubscribeCourses) unsubscribeCourses();
+      if (unsubscribeSettings) unsubscribeSettings();
     };
   }, []);
 
@@ -221,6 +249,51 @@ export default function App() {
       }
       return next;
     });
+  };
+
+  // 管理員：新增或刪除學期選項並同步到雲端
+  const saveSemestersList = async (updatedList) => {
+    setSemesters(updatedList);
+    if (!isCloudConnected) {
+      try {
+        localStorage.setItem('keke_sssh_local_semesters', JSON.stringify(updatedList));
+      } catch (e) {
+        console.error(e);
+      }
+      return;
+    }
+
+    try {
+      const settingsDoc = doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'general');
+      await setDoc(settingsDoc, { semesters: updatedList }, { merge: true });
+    } catch (err) {
+      console.error('儲存學期選項失敗:', err);
+      showToast('儲存學期設定時發生錯誤，請稍後再試！', 'warning');
+    }
+  };
+
+  const handleAddSemesterOption = async (e) => {
+    e.preventDefault();
+    const trimmed = newSemesterInput.trim();
+    if (!trimmed) return;
+    if (semesters.includes(trimmed)) {
+      showToast(`「${trimmed}」已經在學期選單裡面囉！`, 'warning');
+      return;
+    }
+    const nextList = [trimmed, ...semesters];
+    await saveSemestersList(nextList);
+    setNewSemesterInput('');
+    showToast(`已新增學期選項「${trimmed}」！`, 'success');
+  };
+
+  const handleRemoveSemesterOption = async (targetSem) => {
+    if (semesters.length <= 1) {
+      showToast('至少需要保留一個學期選項喔！', 'warning');
+      return;
+    }
+    const nextList = semesters.filter((s) => s !== targetSem);
+    await saveSemestersList(nextList);
+    showToast(`已移除學期選項「${targetSem}」`, 'success');
   };
 
   useEffect(() => {
@@ -266,7 +339,7 @@ export default function App() {
       courseId: targetId,
       teacherChoice: teachers.length > 0 ? teachers[0] : '未指定 / 忘記老師',
       customTeacher: '',
-      semester: '114-1',
+      semester: semesters[0] || '115-1',
       grade: targetCourse?.grade || '高二',
       author: '',
       comment: ''
@@ -549,7 +622,7 @@ export default function App() {
       setIsAdmin(true);
       setIsAdminLoginOpen(false);
       setAdminInputPassword('');
-      showToast('已進入管理員編輯模式，可隨時修改或刪除課程與留言！', 'success');
+      showToast('已進入管理員編輯模式，可管理學期選項、課程與留言！', 'success');
     } else {
       showToast('管理員密碼錯誤，請再試一次！', 'warning');
     }
@@ -587,17 +660,26 @@ export default function App() {
 
           <div className="flex items-center gap-2 sm:gap-3">
             {isAdmin && (
-              <button
-                onClick={() => {
-                  setIsAdmin(false);
-                  showToast('已退出管理員模式', 'success');
-                }}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-amber-500 text-slate-900 hover:bg-amber-400 transition shadow-sm"
-              >
-                <Unlock className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">管理員模式中 (點此登出)</span>
-                <span className="sm:hidden">管理中</span>
-              </button>
+              <>
+                <button
+                  onClick={() => setIsSemesterModalOpen(true)}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-sky-200 text-sky-950 hover:bg-white transition shadow-sm"
+                >
+                  <Calendar className="w-3.5 h-3.5" />
+                  <span>學期設定</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setIsAdmin(false);
+                    showToast('已退出管理員模式', 'success');
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-amber-500 text-slate-900 hover:bg-amber-400 transition shadow-sm"
+                >
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">管理中 (登出)</span>
+                  <span className="sm:hidden">登出</span>
+                </button>
+              </>
             )}
 
             <button
@@ -1123,6 +1205,7 @@ export default function App() {
         </div>
       </footer>
 
+      {/* ================= 彈窗 1：免註冊分享修課心得 ================= */}
       {isContributeOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-5 my-8">
@@ -1236,10 +1319,11 @@ export default function App() {
                       onChange={(e) => setReviewForm({ ...reviewForm, semester: e.target.value })}
                       className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white focus:outline-none focus:border-[#1b4332]"
                     >
-                      <option value="114-1">114-1 學期</option>
-                      <option value="113-2">113-2 學期</option>
-                      <option value="113-1">113-1 學期</option>
-                      <option value="112-2">112-2 學期</option>
+                      {semesters.map((sem) => (
+                        <option key={sem} value={sem}>
+                          {sem} 學期
+                        </option>
+                      ))}
                     </select>
                   </div>
 
@@ -1309,6 +1393,7 @@ export default function App() {
         </div>
       )}
 
+      {/* ================= 彈窗 2：新增一門松高課程 ================= */}
       {isAddCourseOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-5 my-8">
@@ -1443,6 +1528,7 @@ export default function App() {
         </div>
       )}
 
+      {/* ================= 彈窗 3：管理員後台登入 ================= */}
       {isAdminLoginOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl border border-slate-100 space-y-4">
@@ -1459,7 +1545,7 @@ export default function App() {
               </button>
             </div>
             <p className="text-xs text-slate-500">
-              登入後可隨時編輯課程名稱、補填授課老師名單，或刪除不適當的留言。
+              登入後可管理「修課學期選項」、編輯課程名稱與授課老師，或刪除不適當的留言。
             </p>
             <form onSubmit={handleAdminLogin} className="space-y-3">
               <input
@@ -1481,6 +1567,7 @@ export default function App() {
         </div>
       )}
 
+      {/* ================= 彈窗 4：管理員編輯課程資料 ================= */}
       {editingCourse && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-5 my-8">
@@ -1604,6 +1691,79 @@ export default function App() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= 彈窗 5：管理員管理修課學期選項 ================= */}
+      {isSemesterModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 space-y-5">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
+                  <Calendar className="w-4 h-4 text-[#1b4332]" />
+                  管理修課學期選項
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  新增或移除同學「分享心得」時的學期下拉選單
+                </p>
+              </div>
+              <button
+                onClick={() => setIsSemesterModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAddSemesterOption} className="flex gap-2">
+              <input
+                type="text"
+                value={newSemesterInput}
+                onChange={(e) => setNewSemesterInput(e.target.value)}
+                placeholder="輸入新學期（例如：116-1）"
+                className="flex-1 px-3.5 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#1b4332]"
+              />
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-[#1b4332] hover:bg-[#2d6a4f] text-white text-xs font-bold shrink-0"
+              >
+                新增學期
+              </button>
+            </form>
+
+            <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+              <p className="text-xs font-bold text-slate-600">目前開放選擇的學期：</p>
+              <div className="flex flex-wrap gap-2">
+                {semesters.map((sem) => (
+                  <span
+                    key={sem}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#e9f5ee] text-[#1b4332] text-xs font-bold border border-[#b7e4c7]"
+                  >
+                    {sem} 學期
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveSemesterOption(sem)}
+                      title={`移除 ${sem}`}
+                      className="text-slate-400 hover:text-rose-600 transition"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="pt-2 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setIsSemesterModalOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+              >
+                完成
+              </button>
+            </div>
           </div>
         </div>
       )}
