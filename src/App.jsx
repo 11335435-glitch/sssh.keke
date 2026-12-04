@@ -20,7 +20,9 @@ import {
   Trash2,
   Users,
   Filter,
-  Calendar
+  Calendar,
+  Layers,
+  GitMerge
 } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
@@ -68,10 +70,25 @@ const appId = typeof __app_id !== 'undefined' ? __app_id : 'keke-sssh-prod';
 // 預設學期選項（已加入 115-2 與 115-1，且管理員後台可隨時新增修改）
 const DEFAULT_SEMESTERS = ['115-2', '115-1', '114-2', '114-1', '113-2', '113-1'];
 
-// 已清空假課程，預設為空陣列，等待你或同學新增松山高中真實課程
 const INITIAL_COURSES = [];
 
 const FILTER_TABS = ['全部課程', '多元選修', '加深加廣', '部定必修', '校訂必修', '高一', '高二', '高三'];
+
+const GRADE_ORDER = { '高一': 1, '高二': 2, '高三': 3 };
+
+// 標準化課程名稱（去除前後與多餘空白、轉小寫，用於比對是否為同一門課）
+const normalizeCourseName = (name) => (name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+
+// 工具函式：取得單筆課程文件的老師陣列（相容舊資料格式）
+const getCourseTeachers = (course) => {
+  if (Array.isArray(course.teachers) && course.teachers.length > 0) {
+    return course.teachers;
+  }
+  if (course.teacher && course.teacher.trim() && course.teacher !== '依學校選課公告為準') {
+    return [course.teacher.trim()];
+  }
+  return [];
+};
 
 export default function App() {
   // 連線與資料庫狀態
@@ -81,11 +98,13 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(true);
   const isCloudConnected = Boolean(db && user);
 
-  // 介面導航與篩選狀態
-  const [selectedCourseId, setSelectedCourseId] = useState(null);
+  // 介面導航與篩選狀態（改用標準化課程名稱作為群組主鍵，支援跨年級同課名切換）
+  const [selectedCourseKey, setSelectedCourseKey] = useState(null);
+  const [selectedVariantId, setSelectedVariantId] = useState('ALL'); // 課程內頁：年級/班群版本切換
+  const [selectedTeacherFilter, setSelectedTeacherFilter] = useState('全部老師'); // 課程內頁：授課老師切換
+
   const [searchQuery, setSearchQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState('全部課程');
-  const [selectedTeacherFilter, setSelectedTeacherFilter] = useState('全部老師');
 
   // 管理員後台狀態
   const [isAdmin, setIsAdmin] = useState(false);
@@ -97,12 +116,12 @@ export default function App() {
   // 彈窗狀態
   const [isContributeOpen, setIsContributeOpen] = useState(false);
   const [isAddCourseOpen, setIsAddCourseOpen] = useState(false);
-  const [editingCourse, setEditingCourse] = useState(null); // 後台編輯課程用
+  const [editingCourse, setEditingCourse] = useState(null);
 
   // Toast 提示訊息
   const [toast, setToast] = useState(null);
 
-  // 表單狀態：新增修課心得（支援在同門課內選擇授課老師）
+  // 表單狀態：新增修課心得
   const [reviewForm, setReviewForm] = useState({
     courseId: '',
     teacherChoice: '',
@@ -113,7 +132,7 @@ export default function App() {
     comment: ''
   });
 
-  // 表單狀態：新增一門新課程（老師為非必填，支援多位老師用逗號分隔）
+  // 表單狀態：新增一門新課程
   const [courseForm, setCourseForm] = useState({
     name: '',
     teachersText: '',
@@ -142,18 +161,7 @@ export default function App() {
     setToast({ message, type });
     setTimeout(() => {
       setToast(null);
-    }, 4000);
-  };
-
-  // 工具函式：取得課程的老師陣列（相容舊資料格式）
-  const getCourseTeachers = (course) => {
-    if (Array.isArray(course.teachers) && course.teachers.length > 0) {
-      return course.teachers;
-    }
-    if (course.teacher && course.teacher.trim() && course.teacher !== '依學校選課公告為準') {
-      return [course.teacher.trim()];
-    }
-    return [];
+    }, 4500);
   };
 
   // 1. 背景自動匿名連線與即時同步課程清單、學期設定
@@ -217,7 +225,6 @@ export default function App() {
         }
       );
 
-      // 監聽全校共用的學期選項設定
       const settingsDoc = doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'general');
       unsubscribeSettings = onSnapshot(
         settingsDoc,
@@ -251,7 +258,91 @@ export default function App() {
     });
   };
 
-  // 管理員：新增或刪除學期選項並同步到雲端
+  // 偵測資料庫中是否有「完全重複（課名＋類別＋年級皆相同）」的課程群組
+  const duplicateGroups = useMemo(() => {
+    const map = new Map();
+    courses.forEach((c) => {
+      const exactKey = `${normalizeCourseName(c.name)}||${(c.category || '').trim()}||${(c.grade || '').trim()}`;
+      if (!map.has(exactKey)) map.set(exactKey, []);
+      map.get(exactKey).push(c);
+    });
+    return Array.from(map.values()).filter((group) => group.length > 1);
+  }, [courses]);
+
+  // 管理員功能：一鍵合併所有「課名＋類別＋年級」完全相同的重複課程
+  const handleMergeAllDuplicates = async () => {
+    if (duplicateGroups.length === 0) {
+      showToast('目前資料庫沒有發現完全重複的課程喔！', 'success');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      for (const group of duplicateGroups) {
+        // 保留心得數最多（或第一筆）為主課程
+        const sorted = [...group].sort((a, b) => (b.reviews?.length || 0) - (a.reviews?.length || 0));
+        const primary = sorted[0];
+        const duplicates = sorted.slice(1);
+
+        const mergedTeachers = new Set(getCourseTeachers(primary));
+        const mergedTags = new Set(primary.teachingStyle || []);
+        let mergedDescription = primary.description || '';
+        const mergedReviews = [...(primary.reviews || [])];
+        const seenReviewIds = new Set(mergedReviews.map((r) => r.id));
+
+        for (const dup of duplicates) {
+          getCourseTeachers(dup).forEach((t) => mergedTeachers.add(t));
+          (dup.teachingStyle || []).forEach((tag) => mergedTags.add(tag));
+          if (
+            (!mergedDescription || mergedDescription.includes('歡迎修過課的學長姐補充')) &&
+            dup.description &&
+            !dup.description.includes('歡迎修過課的學長姐補充')
+          ) {
+            mergedDescription = dup.description;
+          }
+          (dup.reviews || []).forEach((r) => {
+            if (!seenReviewIds.has(r.id)) {
+              seenReviewIds.add(r.id);
+              mergedReviews.push(r);
+            }
+          });
+        }
+
+        const updatedFields = {
+          teachers: Array.from(mergedTeachers),
+          teachingStyle: Array.from(mergedTags),
+          description: mergedDescription,
+          reviews: mergedReviews
+        };
+
+        if (!isCloudConnected) {
+          const dupIds = new Set(duplicates.map((d) => d.id));
+          updateLocalCourses((prev) =>
+            prev
+              .filter((c) => !dupIds.has(c.id))
+              .map((c) => (c.id === primary.id ? { ...c, ...updatedFields } : c))
+          );
+        } else {
+          await updateDoc(
+            doc(db, 'artifacts', appId, 'public', 'data', 'courses', primary.id),
+            updatedFields
+          );
+          for (const dup of duplicates) {
+            await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'courses', dup.id));
+          }
+        }
+      }
+
+      showToast(`已成功合併 ${duplicateGroups.length} 組重複課程，所有老師與心得皆已完整保留！`, 'success');
+    } catch (err) {
+      console.error('合併重複課程失敗:', err);
+      showToast('合併時發生錯誤，請稍後再試！', 'warning');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  // 管理員：新增或刪除學期選項
   const saveSemestersList = async (updatedList) => {
     setSemesters(updatedList);
     if (!isCloudConnected) {
@@ -296,48 +387,171 @@ export default function App() {
     showToast(`已移除學期選項「${targetSem}」`, 'success');
   };
 
-  useEffect(() => {
-    setSelectedTeacherFilter('全部老師');
-  }, [selectedCourseId]);
+  // 將資料庫中「相同課程名稱」的課程聚合為首頁的一張總覽卡片
+  const groupedCourses = useMemo(() => {
+    const groupsMap = new Map();
 
-  const filteredCourses = useMemo(() => {
-    return courses.filter((course) => {
+    courses.forEach((course) => {
+      const key = normalizeCourseName(course.name);
+      if (!groupsMap.has(key)) {
+        groupsMap.set(key, {
+          key,
+          name: course.name.trim(),
+          variants: []
+        });
+      }
+      groupsMap.get(key).variants.push(course);
+    });
+
+    const result = Array.from(groupsMap.values()).map((group) => {
+      // 依開課年級排序（高一 -> 高二 -> 高三）
+      group.variants.sort(
+        (a, b) => (GRADE_ORDER[a.grade] || 99) - (GRADE_ORDER[b.grade] || 99)
+      );
+
+      const categories = Array.from(new Set(group.variants.map((v) => v.category).filter(Boolean)));
+      const grades = Array.from(new Set(group.variants.map((v) => v.grade).filter(Boolean)));
+      const groups = Array.from(new Set(group.variants.map((v) => v.group).filter(Boolean)));
+      const allTeachers = Array.from(
+        new Set(group.variants.flatMap((v) => getCourseTeachers(v)))
+      );
+      const allTags = Array.from(
+        new Set(group.variants.flatMap((v) => v.teachingStyle || []))
+      );
+      const allReviews = group.variants.flatMap((v) =>
+        (v.reviews || []).map((r) => ({
+          ...r,
+          _variantId: v.id,
+          _variantGrade: v.grade,
+          _variantCategory: v.category
+        }))
+      );
+
+      // 挑選出最完整的一段課程簡介作為總覽簡介
+      const bestDescription =
+        group.variants.find(
+          (v) => v.description && !v.description.includes('歡迎修過課的學長姐補充')
+        )?.description ||
+        group.variants[0]?.description ||
+        '';
+
+      return {
+        ...group,
+        categories,
+        grades,
+        groups,
+        allTeachers,
+        allTags,
+        allReviews,
+        bestDescription
+      };
+    });
+
+    result.sort((a, b) => b.allReviews.length - a.allReviews.length);
+    return result;
+  }, [courses]);
+
+  // 切換課程群組時，重置內頁的年級版本與老師篩選器
+  useEffect(() => {
+    setSelectedVariantId('ALL');
+    setSelectedTeacherFilter('全部老師');
+  }, [selectedCourseKey]);
+
+  // 首頁搜尋與分類篩選
+  const filteredGroupedCourses = useMemo(() => {
+    return groupedCourses.filter((group) => {
       const q = searchQuery.trim().toLowerCase();
-      const teachersList = getCourseTeachers(course);
       const matchesSearch =
         !q ||
-        course.name.toLowerCase().includes(q) ||
-        teachersList.some((t) => t.toLowerCase().includes(q)) ||
-        (course.description && course.description.toLowerCase().includes(q));
+        group.name.toLowerCase().includes(q) ||
+        group.allTeachers.some((t) => t.toLowerCase().includes(q)) ||
+        group.variants.some((v) => v.description && v.description.toLowerCase().includes(q));
 
       const matchesTab =
         activeFilter === '全部課程' ||
-        course.category === activeFilter ||
-        course.grade === activeFilter;
+        group.categories.includes(activeFilter) ||
+        group.grades.includes(activeFilter);
 
       return matchesSearch && matchesTab;
     });
-  }, [courses, searchQuery, activeFilter]);
+  }, [groupedCourses, searchQuery, activeFilter]);
 
-  const activeCourse = useMemo(() => {
-    return courses.find((c) => c.id === selectedCourseId) || null;
-  }, [courses, selectedCourseId]);
+  // 當前點進去的課程群組
+  const activeCourseGroup = useMemo(() => {
+    if (!selectedCourseKey) return null;
+    return groupedCourses.find((g) => g.key === selectedCourseKey) || null;
+  }, [groupedCourses, selectedCourseKey]);
 
+  // 課程內頁：根據使用者點選的「年級/班別版本」決定目前展示的課程子版本
+  const currentVariant = useMemo(() => {
+    if (!activeCourseGroup) return null;
+    if (selectedVariantId === 'ALL') return null;
+    return activeCourseGroup.variants.find((v) => v.id === selectedVariantId) || null;
+  }, [activeCourseGroup, selectedVariantId]);
+
+  // 課程內頁：在目前選定的年級版本下，可用的授課老師清單
+  const availableTeachersInView = useMemo(() => {
+    if (!activeCourseGroup) return [];
+    const targetVariants = currentVariant ? [currentVariant] : activeCourseGroup.variants;
+    const teacherSet = new Set();
+
+    targetVariants.forEach((v) => {
+      getCourseTeachers(v).forEach((t) => teacherSet.add(t));
+      (v.reviews || []).forEach((r) => {
+        if (r.teacher && r.teacher !== '未指定老師') {
+          teacherSet.add(r.teacher);
+        }
+      });
+    });
+
+    return Array.from(teacherSet);
+  }, [activeCourseGroup, currentVariant]);
+
+  // 課程內頁：經過「年級版本」與「授課老師」雙重篩選後的心得列表
   const filteredReviews = useMemo(() => {
-    if (!activeCourse) return [];
-    const allReviews = activeCourse.reviews || [];
-    if (selectedTeacherFilter === '全部老師') return allReviews;
-    return allReviews.filter((r) => (r.teacher || '未指定老師') === selectedTeacherFilter);
-  }, [activeCourse, selectedTeacherFilter]);
+    if (!activeCourseGroup) return [];
+    let list = activeCourseGroup.allReviews;
 
-  const openContributeModal = (preselectedCourseId = null) => {
-    const targetId = preselectedCourseId || selectedCourseId || (courses[0] ? courses[0].id : '');
+    if (selectedVariantId !== 'ALL') {
+      list = list.filter((r) => r._variantId === selectedVariantId);
+    }
+
+    if (selectedTeacherFilter !== '全部老師') {
+      list = list.filter((r) => (r.teacher || '未指定老師') === selectedTeacherFilter);
+    }
+
+    return list;
+  }, [activeCourseGroup, selectedVariantId, selectedTeacherFilter]);
+
+  // 開啟「分享心得」彈窗，自動帶入使用者目前正在瀏覽的年級版本與老師
+  const openContributeModal = (preselectedCourseId = null, preselectedTeacher = null) => {
+    let targetId = preselectedCourseId;
+
+    if (!targetId && activeCourseGroup) {
+      targetId =
+        selectedVariantId !== 'ALL'
+          ? selectedVariantId
+          : activeCourseGroup.variants[0]?.id || '';
+    }
+    if (!targetId) {
+      targetId = courses[0] ? courses[0].id : '';
+    }
+
     const targetCourse = courses.find((c) => c.id === targetId);
     const teachers = targetCourse ? getCourseTeachers(targetCourse) : [];
 
+    let initialTeacherChoice = '未指定 / 忘記老師';
+    if (preselectedTeacher && preselectedTeacher !== '全部老師') {
+      initialTeacherChoice = preselectedTeacher;
+    } else if (selectedTeacherFilter !== '全部老師') {
+      initialTeacherChoice = selectedTeacherFilter;
+    } else if (teachers.length > 0) {
+      initialTeacherChoice = teachers[0];
+    }
+
     setReviewForm({
       courseId: targetId,
-      teacherChoice: teachers.length > 0 ? teachers[0] : '未指定 / 忘記老師',
+      teacherChoice: initialTeacherChoice,
       customTeacher: '',
       semester: semesters[0] || '115-1',
       grade: targetCourse?.grade || '高二',
@@ -347,17 +561,20 @@ export default function App() {
     setIsContributeOpen(true);
   };
 
+  // 切換心得表單中的課程版本時，同步更新老師下拉選單與年級
   const handleReviewCourseChange = (newCourseId) => {
     const targetCourse = courses.find((c) => c.id === newCourseId);
     const teachers = targetCourse ? getCourseTeachers(targetCourse) : [];
     setReviewForm((prev) => ({
       ...prev,
       courseId: newCourseId,
+      grade: targetCourse?.grade || prev.grade,
       teacherChoice: teachers.length > 0 ? teachers[0] : '未指定 / 忘記老師',
       customTeacher: ''
     }));
   };
 
+  // 送出修課心得
   const handleAddReview = async (e) => {
     e.preventDefault();
     if (!reviewForm.courseId || !reviewForm.comment.trim()) {
@@ -410,7 +627,7 @@ export default function App() {
       );
       setIsSubmitting(false);
       setIsContributeOpen(false);
-      showToast('感謝分享！你的修課心得已發佈（目前為單機暫存模式）🎉', 'success');
+      showToast('感謝分享！你的修課心得已發佈（單機暫存模式）🎉', 'success');
       return;
     }
 
@@ -431,6 +648,7 @@ export default function App() {
     }
   };
 
+  // 新增一門松高課程（含：課程名稱 + 課程類別 + 開課年級 皆相同時自動合併！）
   const handleAddCourse = async (e) => {
     e.preventDefault();
     if (!courseForm.name.trim()) {
@@ -439,6 +657,9 @@ export default function App() {
     }
 
     setIsSubmitting(true);
+    const trimmedName = courseForm.name.trim().replace(/\s+/g, ' ');
+    const normName = normalizeCourseName(trimmedName);
+
     const tagsArray = courseForm.teachingStyleText
       .split(/[,，、\s]+/)
       .map((t) => t.trim())
@@ -450,8 +671,91 @@ export default function App() {
       .filter(Boolean)
       .map((t) => (t.includes('老師') ? t : `${t} 老師`));
 
+    // 【核心防呆】檢查是否已有「課程名稱 + 課程類別 + 開課年級」完全相同的課程
+    const exactMatchCourse = courses.find(
+      (c) =>
+        normalizeCourseName(c.name) === normName &&
+        c.category === courseForm.category &&
+        c.grade === courseForm.grade
+    );
+
+    if (exactMatchCourse) {
+      // 自動把新填寫的老師、標籤合併進原本那門課
+      const mergedTeachers = Array.from(
+        new Set([...getCourseTeachers(exactMatchCourse), ...teachersArray])
+      );
+      const mergedTags = Array.from(
+        new Set([...(exactMatchCourse.teachingStyle || []), ...tagsArray])
+      );
+
+      let updatedDescription = exactMatchCourse.description;
+      if (
+        courseForm.description.trim() &&
+        (!updatedDescription || updatedDescription.includes('歡迎修過課的學長姐補充'))
+      ) {
+        updatedDescription = courseForm.description.trim();
+      }
+
+      if (!isCloudConnected) {
+        updateLocalCourses((prev) =>
+          prev.map((c) =>
+            c.id === exactMatchCourse.id
+              ? {
+                  ...c,
+                  teachers: mergedTeachers,
+                  teachingStyle: mergedTags,
+                  description: updatedDescription
+                }
+              : c
+          )
+        );
+      } else {
+        try {
+          const courseRef = doc(
+            db,
+            'artifacts',
+            appId,
+            'public',
+            'data',
+            'courses',
+            exactMatchCourse.id
+          );
+          await updateDoc(courseRef, {
+            teachers: mergedTeachers,
+            teachingStyle: mergedTags,
+            description: updatedDescription
+          });
+        } catch (err) {
+          console.error('自動合併課程失敗:', err);
+          setIsSubmitting(false);
+          showToast('合併課程資料時發生錯誤，請稍後再試！', 'warning');
+          return;
+        }
+      }
+
+      setIsSubmitting(false);
+      setIsAddCourseOpen(false);
+      setSelectedCourseKey(normName);
+      setSelectedVariantId(exactMatchCourse.id);
+      setCourseForm({
+        name: '',
+        teachersText: '',
+        category: '多元選修',
+        grade: '高二',
+        group: '不限班群',
+        teachingStyleText: '分組報告, 無筆試',
+        description: ''
+      });
+      showToast(
+        `資料庫已有「${exactMatchCourse.grade}・${exactMatchCourse.category}・${exactMatchCourse.name}」，已自動為你合併授課老師並跳轉至課程頁面！`,
+        'success'
+      );
+      return;
+    }
+
+    // 若沒有完全重複，則建立新課程文件（若同課名但不同年級/類別，首頁也會自動聚合在同張卡並提供切換！）
     const newCourseData = {
-      name: courseForm.name.trim(),
+      name: trimmedName,
       teachers: teachersArray,
       category: courseForm.category,
       grade: courseForm.grade,
@@ -463,12 +767,15 @@ export default function App() {
       reviews: []
     };
 
+    const hasSameNameDifferentVariant = courses.some((c) => normalizeCourseName(c.name) === normName);
+
     if (!isCloudConnected) {
       const localCourse = { id: `c_${Date.now()}`, ...newCourseData };
       updateLocalCourses((prev) => [localCourse, ...prev]);
       setIsSubmitting(false);
       setIsAddCourseOpen(false);
-      setSelectedCourseId(localCourse.id);
+      setSelectedCourseKey(normName);
+      setSelectedVariantId(localCourse.id);
       setCourseForm({
         name: '',
         teachersText: '',
@@ -478,7 +785,12 @@ export default function App() {
         teachingStyleText: '分組報告, 無筆試',
         description: ''
       });
-      showToast(`已建立新課程「${newCourseData.name}」（單機暫存模式）！`, 'success');
+      showToast(
+        hasSameNameDifferentVariant
+          ? `已新增「${newCourseData.grade}・${newCourseData.name}」，並自動與同名課程整合切換！`
+          : `已建立新課程「${newCourseData.name}」（單機暫存模式）！`,
+        'success'
+      );
       return;
     }
 
@@ -486,7 +798,8 @@ export default function App() {
       const coursesCol = collection(db, 'artifacts', appId, 'public', 'data', 'courses');
       const docRef = await addDoc(coursesCol, newCourseData);
       setIsAddCourseOpen(false);
-      setSelectedCourseId(docRef.id);
+      setSelectedCourseKey(normName);
+      setSelectedVariantId(docRef.id);
       setCourseForm({
         name: '',
         teachersText: '',
@@ -496,7 +809,12 @@ export default function App() {
         teachingStyleText: '分組報告, 無筆試',
         description: ''
       });
-      showToast(`已為松高資料庫建立新課程「${newCourseData.name}」！`, 'success');
+      showToast(
+        hasSameNameDifferentVariant
+          ? `已新增「${newCourseData.grade}・${newCourseData.name}」，點進課程即可自由切換不同年級與老師！`
+          : `已為松高資料庫建立新課程「${newCourseData.name}」！`,
+        'success'
+      );
     } catch (err) {
       console.error('新增課程失敗:', err);
       showToast('新增課程失敗，請稍後再試！', 'warning');
@@ -505,6 +823,7 @@ export default function App() {
     }
   };
 
+  // 管理員：開啟編輯課程視窗
   const openEditCourseModal = (course, e) => {
     if (e) e.stopPropagation();
     const teachersList = getCourseTeachers(course);
@@ -521,6 +840,7 @@ export default function App() {
     setEditingCourse(course);
   };
 
+  // 管理員：儲存課程編輯
   const handleSaveCourseEdit = async (e) => {
     e.preventDefault();
     if (!editForm.name.trim()) {
@@ -541,7 +861,7 @@ export default function App() {
       .map((t) => (t.includes('老師') ? t : `${t} 老師`));
 
     const updatedFields = {
-      name: editForm.name.trim(),
+      name: editForm.name.trim().replace(/\s+/g, ' '),
       teachers: teachersArray,
       category: editForm.category,
       grade: editForm.grade,
@@ -556,6 +876,7 @@ export default function App() {
       );
       setIsSubmitting(false);
       setEditingCourse(null);
+      setSelectedCourseKey(normalizeCourseName(updatedFields.name));
       showToast('課程資料已更新！', 'success');
       return;
     }
@@ -564,6 +885,7 @@ export default function App() {
       const courseRef = doc(db, 'artifacts', appId, 'public', 'data', 'courses', editForm.id);
       await updateDoc(courseRef, updatedFields);
       setEditingCourse(null);
+      setSelectedCourseKey(normalizeCourseName(updatedFields.name));
       showToast('全校雲端課程資料已更新！', 'success');
     } catch (err) {
       console.error('更新課程失敗:', err);
@@ -573,25 +895,27 @@ export default function App() {
     }
   };
 
-  const handleDeleteCourse = async (courseId, courseName, e) => {
+  // 管理員：刪除單筆課程版本
+  const handleDeleteCourse = async (courseId, courseLabel, e) => {
     if (e) e.stopPropagation();
     if (!isCloudConnected) {
       updateLocalCourses((prev) => prev.filter((c) => c.id !== courseId));
-      if (selectedCourseId === courseId) setSelectedCourseId(null);
-      showToast(`已刪除課程「${courseName}」`, 'success');
+      if (selectedVariantId === courseId) setSelectedVariantId('ALL');
+      showToast(`已刪除「${courseLabel}」`, 'success');
       return;
     }
 
     try {
       await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'courses', courseId));
-      if (selectedCourseId === courseId) setSelectedCourseId(null);
-      showToast(`已從資料庫刪除課程「${courseName}」`, 'success');
+      if (selectedVariantId === courseId) setSelectedVariantId('ALL');
+      showToast(`已從資料庫刪除「${courseLabel}」`, 'success');
     } catch (err) {
       console.error('刪除課程失敗:', err);
       showToast('刪除失敗，請稍後再試！', 'warning');
     }
   };
 
+  // 管理員：刪除單則不當心得
   const handleDeleteReview = async (courseId, reviewId) => {
     const targetCourse = courses.find((c) => c.id === courseId);
     if (!targetCourse) return;
@@ -622,7 +946,7 @@ export default function App() {
       setIsAdmin(true);
       setIsAdminLoginOpen(false);
       setAdminInputPassword('');
-      showToast('已進入管理員編輯模式，可管理學期選項、課程與留言！', 'success');
+      showToast('已進入管理員編輯模式！', 'success');
     } else {
       showToast('管理員密碼錯誤，請再試一次！', 'warning');
     }
@@ -633,13 +957,38 @@ export default function App() {
     [courses]
   );
 
+  // 課程詳情頁上方要展示的資料（依據目前選擇的「全部年級」或「單一年級版本」動態切換）
+  const activeDisplayInfo = useMemo(() => {
+    if (!activeCourseGroup) return null;
+    if (currentVariant) {
+      return {
+        categories: [currentVariant.category],
+        grades: [currentVariant.grade],
+        groups: [currentVariant.group],
+        teachers: getCourseTeachers(currentVariant),
+        tags: currentVariant.teachingStyle || [],
+        description: currentVariant.description,
+        reviewCount: (currentVariant.reviews || []).length
+      };
+    }
+    return {
+      categories: activeCourseGroup.categories,
+      grades: activeCourseGroup.grades,
+      groups: activeCourseGroup.groups,
+      teachers: activeCourseGroup.allTeachers,
+      tags: activeCourseGroup.allTags,
+      description: activeCourseGroup.bestDescription,
+      reviewCount: activeCourseGroup.allReviews.length
+    };
+  }, [activeCourseGroup, currentVariant]);
+
   return (
     <div className="min-h-screen bg-[#f4f7f5] text-slate-800 font-sans selection:bg-[#1b4332] selection:text-white flex flex-col">
       {/* 頂部導航列 */}
       <header className="sticky top-0 z-30 bg-[#1b4332] text-white shadow-md">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
           <button
-            onClick={() => setSelectedCourseId(null)}
+            onClick={() => setSelectedCourseKey(null)}
             className="flex items-center gap-2.5 text-left group focus:outline-none"
           >
             <div className="w-10 h-10 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center group-hover:bg-white/25 transition">
@@ -661,12 +1010,22 @@ export default function App() {
           <div className="flex items-center gap-2 sm:gap-3">
             {isAdmin && (
               <>
+                {duplicateGroups.length > 0 && (
+                  <button
+                    onClick={handleMergeAllDuplicates}
+                    disabled={isSubmitting}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-rose-200 text-rose-950 hover:bg-white transition shadow-sm animate-pulse"
+                  >
+                    <GitMerge className="w-3.5 h-3.5" />
+                    <span>合併重複 ({duplicateGroups.length})</span>
+                  </button>
+                )}
                 <button
                   onClick={() => setIsSemesterModalOpen(true)}
                   className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-sky-200 text-sky-950 hover:bg-white transition shadow-sm"
                 >
                   <Calendar className="w-3.5 h-3.5" />
-                  <span>學期設定</span>
+                  <span className="hidden sm:inline">學期設定</span>
                 </button>
                 <button
                   onClick={() => {
@@ -730,11 +1089,12 @@ export default function App() {
       )}
 
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
-        {selectedCourseId && activeCourse ? (
+        {selectedCourseKey && activeCourseGroup && activeDisplayInfo ? (
+          /* ================= 視圖 B：單一課程詳情（支援不同年級/類別與不同老師自由切換） ================= */
           <div className="space-y-6">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <button
-                onClick={() => setSelectedCourseId(null)}
+                onClick={() => setSelectedCourseKey(null)}
                 className="inline-flex items-center gap-2 text-sm font-semibold text-[#1b4332] hover:text-[#2d6a4f] bg-white px-4 py-2 rounded-xl border border-slate-200 shadow-sm transition"
               >
                 <ArrowLeft className="w-4 h-4" />
@@ -742,55 +1102,166 @@ export default function App() {
               </button>
 
               {isAdmin && (
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={(e) => openEditCourseModal(activeCourse, e)}
-                    className="inline-flex items-center gap-1.5 text-xs font-bold bg-amber-100 text-amber-900 hover:bg-amber-200 px-3 py-2 rounded-xl border border-amber-300 transition"
-                  >
-                    <Edit3 className="w-3.5 h-3.5" />
-                    編輯課程資訊
-                  </button>
-                  <button
-                    onClick={(e) => handleDeleteCourse(activeCourse.id, activeCourse.name, e)}
-                    className="inline-flex items-center gap-1.5 text-xs font-bold bg-rose-100 text-rose-800 hover:bg-rose-200 px-3 py-2 rounded-xl border border-rose-300 transition"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    刪除整門課
-                  </button>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {activeCourseGroup.variants.length === 1 || currentVariant ? (
+                    <>
+                      <button
+                        onClick={(e) =>
+                          openEditCourseModal(currentVariant || activeCourseGroup.variants[0], e)
+                        }
+                        className="inline-flex items-center gap-1.5 text-xs font-bold bg-amber-100 text-amber-900 hover:bg-amber-200 px-3 py-2 rounded-xl border border-amber-300 transition"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        編輯此年級課程
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          const target = currentVariant || activeCourseGroup.variants[0];
+                          handleDeleteCourse(
+                            target.id,
+                            `${target.grade}・${target.name}`,
+                            e
+                          );
+                        }}
+                        className="inline-flex items-center gap-1.5 text-xs font-bold bg-rose-100 text-rose-800 hover:bg-rose-200 px-3 py-2 rounded-xl border border-rose-300 transition"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        刪除此年級課程
+                      </button>
+                    </>
+                  ) : (
+                    <span className="text-xs text-amber-800 bg-amber-50 px-3 py-1.5 rounded-xl border border-amber-200">
+                      提示：點選下方特定年級頁籤即可單獨編輯或刪除該年級版本
+                    </span>
+                  )}
                 </div>
               )}
             </div>
 
+            {/* 雙層進階選擇器面板：年級/類別切換 + 授課老師切換 */}
+            {(activeCourseGroup.variants.length > 1 || availableTeachersInView.length > 0) && (
+              <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#b7e4c7] shadow-xs space-y-3.5">
+                {/* 第一排：不同年級或課程類別切換 */}
+                {activeCourseGroup.variants.length > 1 && (
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-bold text-[#1b4332] flex items-center gap-1.5 min-w-[96px]">
+                      <Layers className="w-4 h-4 text-[#2d6a4f]" />
+                      開課年級版本：
+                    </span>
+                    <button
+                      onClick={() => {
+                        setSelectedVariantId('ALL');
+                        setSelectedTeacherFilter('全部老師');
+                      }}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+                        selectedVariantId === 'ALL'
+                          ? 'bg-[#1b4332] text-white shadow-xs'
+                          : 'bg-[#f4f9f6] text-slate-700 hover:bg-[#e9f5ee] border border-slate-200'
+                      }`}
+                    >
+                      全部年級總覽 ({activeCourseGroup.allReviews.length})
+                    </button>
+                    {activeCourseGroup.variants.map((variant) => {
+                      const isSelected = selectedVariantId === variant.id;
+                      return (
+                        <button
+                          key={variant.id}
+                          onClick={() => {
+                            setSelectedVariantId(variant.id);
+                            setSelectedTeacherFilter('全部老師');
+                          }}
+                          className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+                            isSelected
+                              ? 'bg-[#1b4332] text-white shadow-xs'
+                              : 'bg-[#f4f9f6] text-slate-700 hover:bg-[#e9f5ee] border border-slate-200'
+                          }`}
+                        >
+                          {variant.grade}・{variant.category} ({(variant.reviews || []).length})
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* 第二排：不同授課老師切換 */}
+                {availableTeachersInView.length > 0 && (
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-bold text-[#1b4332] flex items-center gap-1.5 min-w-[96px]">
+                      <Users className="w-4 h-4 text-[#2d6a4f]" />
+                      授課老師分流：
+                    </span>
+                    <button
+                      onClick={() => setSelectedTeacherFilter('全部老師')}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+                        selectedTeacherFilter === '全部老師'
+                          ? 'bg-[#2d6a4f] text-white shadow-xs'
+                          : 'bg-slate-50 text-slate-700 hover:bg-slate-100 border border-slate-200'
+                      }`}
+                    >
+                      全部老師
+                    </button>
+                    {availableTeachersInView.map((teacherName) => (
+                      <button
+                        key={teacherName}
+                        onClick={() => setSelectedTeacherFilter(teacherName)}
+                        className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+                          selectedTeacherFilter === teacherName
+                            ? 'bg-[#2d6a4f] text-white shadow-xs'
+                            : 'bg-slate-50 text-slate-700 hover:bg-slate-100 border border-slate-200'
+                        }`}
+                      >
+                        {teacherName}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 課程基本資訊卡片（會隨上方年級版本切換動態顯示對應簡介與班群） */}
             <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200/80 shadow-sm relative overflow-hidden">
               <div className="absolute top-0 right-0 w-40 h-40 bg-[#d8f3dc]/40 rounded-bl-full -z-0 pointer-events-none" />
 
               <div className="relative z-10 flex flex-col md:flex-row md:items-start justify-between gap-6">
                 <div className="space-y-3 max-w-2xl">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="px-3 py-1 rounded-full text-xs font-bold bg-[#1b4332] text-white">
-                      {activeCourse.category}
-                    </span>
+                    {activeDisplayInfo.categories.map((cat, idx) => (
+                      <span
+                        key={idx}
+                        className="px-3 py-1 rounded-full text-xs font-bold bg-[#1b4332] text-white"
+                      >
+                        {cat}
+                      </span>
+                    ))}
                     <span className="px-3 py-1 rounded-full text-xs font-semibold bg-[#e9f5ee] text-[#1b4332]">
-                      {activeCourse.grade}・{activeCourse.group}
+                      {activeDisplayInfo.grades.join(' / ')}・{activeDisplayInfo.groups.join(' / ')}
                     </span>
                   </div>
 
                   <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">
-                    {activeCourse.name}
+                    {activeCourseGroup.name}
                   </h1>
 
                   <div className="flex flex-wrap items-center gap-2 text-sm text-slate-600 font-medium">
                     <Users className="w-4 h-4 text-[#2d6a4f] shrink-0" />
                     <span>授課老師：</span>
-                    {getCourseTeachers(activeCourse).length > 0 ? (
+                    {activeDisplayInfo.teachers.length > 0 ? (
                       <div className="flex flex-wrap gap-1.5">
-                        {getCourseTeachers(activeCourse).map((t, idx) => (
-                          <span
+                        {activeDisplayInfo.teachers.map((t, idx) => (
+                          <button
                             key={idx}
-                            className="px-2.5 py-0.5 rounded-lg bg-[#e9f5ee] text-[#1b4332] font-semibold text-xs border border-[#b7e4c7]"
+                            onClick={() =>
+                              setSelectedTeacherFilter((prev) => (prev === t ? '全部老師' : t))
+                            }
+                            title="點擊可篩選這位老師的心得"
+                            className={`px-2.5 py-0.5 rounded-lg font-semibold text-xs border transition ${
+                              selectedTeacherFilter === t
+                                ? 'bg-[#1b4332] text-white border-[#1b4332]'
+                                : 'bg-[#e9f5ee] text-[#1b4332] border-[#b7e4c7] hover:bg-[#d8f3dc]'
+                            }`}
                           >
                             {t}
-                          </span>
+                          </button>
                         ))}
                       </div>
                     ) : (
@@ -799,11 +1270,11 @@ export default function App() {
                   </div>
 
                   <p className="text-slate-600 text-sm sm:text-base leading-relaxed pt-1">
-                    {activeCourse.description}
+                    {activeDisplayInfo.description}
                   </p>
 
                   <div className="flex flex-wrap gap-2 pt-2">
-                    {(activeCourse.teachingStyle || []).map((tag, idx) => (
+                    {activeDisplayInfo.tags.map((tag, idx) => (
                       <span
                         key={idx}
                         className="px-3 py-1 rounded-lg text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200/70"
@@ -816,14 +1287,18 @@ export default function App() {
 
                 <div className="bg-[#f4f9f6] border border-[#b7e4c7] rounded-2xl p-5 flex flex-col items-center justify-center text-center min-w-[210px] shrink-0">
                   <span className="text-xs font-semibold text-[#2d6a4f] uppercase tracking-wider">
-                    學長姐真實回饋
+                    {currentVariant ? `${currentVariant.grade}版本回饋` : '全校累積真實回饋'}
                   </span>
                   <div className="text-4xl font-black text-[#1b4332] my-1">
-                    {(activeCourse.reviews || []).length}
+                    {filteredReviews.length}
                     <span className="text-base font-bold text-slate-500 ml-1">則心得</span>
                   </div>
                   <button
-                    onClick={() => openContributeModal(activeCourse.id)}
+                    onClick={() =>
+                      openContributeModal(
+                        currentVariant ? currentVariant.id : activeCourseGroup.variants[0]?.id
+                      )
+                    }
                     className="mt-3 w-full py-2.5 px-4 rounded-xl bg-[#1b4332] hover:bg-[#2d6a4f] text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition"
                   >
                     <PlusCircle className="w-4 h-4" />
@@ -833,59 +1308,43 @@ export default function App() {
               </div>
             </div>
 
+            {/* 學長姐修課心得留言區 */}
             <div className="space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
                 <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
                   <MessageSquare className="w-5 h-5 text-[#1b4332]" />
                   修課心得與選課建議 ({filteredReviews.length})
+                  {(selectedVariantId !== 'ALL' || selectedTeacherFilter !== '全部老師') && (
+                    <span className="text-xs font-medium text-[#2d6a4f] bg-[#e9f5ee] px-2.5 py-1 rounded-full">
+                      已套用篩選條件
+                    </span>
+                  )}
                 </h2>
 
-                {(activeCourse.reviews || []).length > 0 && (
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-xs font-semibold text-slate-500 flex items-center gap-1">
-                      <Filter className="w-3.5 h-3.5" />
-                      依老師篩選：
-                    </span>
-                    <button
-                      onClick={() => setSelectedTeacherFilter('全部老師')}
-                      className={`px-3 py-1 rounded-full text-xs font-semibold transition ${
-                        selectedTeacherFilter === '全部老師'
-                          ? 'bg-[#1b4332] text-white'
-                          : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
-                      }`}
-                    >
-                      全部老師
-                    </button>
-                    {Array.from(
-                      new Set(
-                        (activeCourse.reviews || []).map((r) => r.teacher || '未指定老師')
-                      )
-                    ).map((teacherName) => (
-                      <button
-                        key={teacherName}
-                        onClick={() => setSelectedTeacherFilter(teacherName)}
-                        className={`px-3 py-1 rounded-full text-xs font-semibold transition ${
-                          selectedTeacherFilter === teacherName
-                            ? 'bg-[#1b4332] text-white'
-                            : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
-                        }`}
-                      >
-                        {teacherName}
-                      </button>
-                    ))}
-                  </div>
+                {(selectedVariantId !== 'ALL' || selectedTeacherFilter !== '全部老師') && (
+                  <button
+                    onClick={() => {
+                      setSelectedVariantId('ALL');
+                      setSelectedTeacherFilter('全部老師');
+                    }}
+                    className="text-xs font-bold text-slate-500 hover:text-[#1b4332] underline"
+                  >
+                    顯示這門課的所有心得
+                  </button>
                 )}
               </div>
 
               {filteredReviews.length === 0 ? (
                 <div className="bg-white rounded-2xl p-10 text-center border border-dashed border-slate-300 space-y-3">
                   <p className="text-slate-500 text-sm">
-                    {selectedTeacherFilter === '全部老師'
-                      ? '這門課目前還沒有人留下心得，快來當第一位造福學弟妹的松高人吧！'
-                      : `目前還沒有「${selectedTeacherFilter}」的修課心得喔！`}
+                    目前這個篩選條件下還沒有人留下心得，快來當第一位造福學弟妹的松高人吧！
                   </p>
                   <button
-                    onClick={() => openContributeModal(activeCourse.id)}
+                    onClick={() =>
+                      openContributeModal(
+                        currentVariant ? currentVariant.id : activeCourseGroup.variants[0]?.id
+                      )
+                    }
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1b4332] text-white text-xs font-bold hover:bg-[#2d6a4f] transition"
                   >
                     <PlusCircle className="w-4 h-4" />
@@ -905,8 +1364,8 @@ export default function App() {
                             <span className="px-2.5 py-0.5 rounded-md text-xs font-bold bg-[#e9f5ee] text-[#1b4332]">
                               {review.semester} 學期
                             </span>
-                            <span className="text-xs font-medium text-slate-500">
-                              {review.grade}修課
+                            <span className="text-xs font-medium text-slate-600 bg-slate-100 px-2 py-0.5 rounded-md">
+                              {review.grade || review._variantGrade}修課
                             </span>
                             {review.teacher && review.teacher !== '未指定老師' && (
                               <span className="px-2.5 py-0.5 rounded-md text-xs font-bold bg-sky-50 text-sky-800 border border-sky-200">
@@ -924,7 +1383,7 @@ export default function App() {
                             )}
                             {isAdmin && (
                               <button
-                                onClick={() => handleDeleteReview(activeCourse.id, review.id)}
+                                onClick={() => handleDeleteReview(review._variantId, review.id)}
                                 title="管理員刪除這則留言"
                                 className="p-1 rounded-lg text-rose-600 hover:bg-rose-50 border border-transparent hover:border-rose-200 transition"
                               >
@@ -950,6 +1409,7 @@ export default function App() {
             </div>
           </div>
         ) : (
+          /* ================= 視圖 A：首頁課程總覽與搜尋（同課名自動聚合為單一卡片） ================= */
           <div className="space-y-7">
             <div className="bg-gradient-to-br from-[#1b4332] via-[#23533e] to-[#2d6a4f] rounded-3xl p-6 sm:p-10 text-white shadow-lg relative overflow-hidden">
               <div className="absolute -right-10 -bottom-10 w-64 h-64 bg-white/5 rounded-full pointer-events-none" />
@@ -968,7 +1428,7 @@ export default function App() {
                 </h1>
 
                 <p className="text-sm sm:text-base text-[#d8f3dc]/90 leading-relaxed max-w-2xl">
-                  彙整松山高中多元選修、加深加廣與必修課程的真實上課方式、評量比例與學長姐建議。不打分數、不貼標籤，用最溫暖真實的經驗傳承幫助彼此。
+                  彙整松山高中多元選修、加深加廣與必修課程的真實上課方式、評量比例與學長姐建議。同門課不同老師或年級可點進去自由切換查看！
                 </p>
 
                 <div className="pt-2">
@@ -995,7 +1455,7 @@ export default function App() {
                 <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-[#b7e4c7]">
                   <span className="flex items-center gap-1.5">
                     <BookOpen className="w-4 h-4" />
-                    已收錄 <strong>{courses.length}</strong> 門松高課程
+                    已收錄 <strong>{groupedCourses.length}</strong> 門松高課程
                   </span>
                   <span className="flex items-center gap-1.5">
                     <Sparkles className="w-4 h-4" />
@@ -1026,7 +1486,7 @@ export default function App() {
               </div>
 
               <span className="text-xs font-medium text-slate-500">
-                顯示 {filteredCourses.length} 門課程
+                顯示 {filteredGroupedCourses.length} 門課程
               </span>
             </div>
 
@@ -1043,17 +1503,19 @@ export default function App() {
                   </div>
                 ))}
               </div>
-            ) : filteredCourses.length === 0 ? (
+            ) : filteredGroupedCourses.length === 0 ? (
               <div className="bg-white rounded-3xl p-12 text-center border border-slate-200/80 space-y-4">
                 <div className="w-14 h-14 rounded-2xl bg-[#e9f5ee] text-[#1b4332] flex items-center justify-center mx-auto">
                   <BookOpen className="w-7 h-7" />
                 </div>
                 <div className="space-y-1">
                   <h3 className="text-lg font-bold text-slate-800">
-                    {courses.length === 0 ? '目前資料庫還是全新的起步狀態！' : '找不到符合條件的課程'}
+                    {groupedCourses.length === 0
+                      ? '目前資料庫還是全新的起步狀態！'
+                      : '找不到符合條件的課程'}
                   </h3>
                   <p className="text-sm text-slate-500">
-                    {courses.length === 0
+                    {groupedCourses.length === 0
                       ? '點擊下方按鈕新增第一門松山高中課程（授課老師可先留白沒關係喔！）。'
                       : '試試看切換其他分類，或者直接幫松高資料庫新增這門課！'}
                   </p>
@@ -1081,64 +1543,60 @@ export default function App() {
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-                {filteredCourses.map((course) => {
-                  const reviewCount = (course.reviews || []).length;
-                  const latestReview = course.reviews && course.reviews[0];
-                  const teachersList = getCourseTeachers(course);
+                {filteredGroupedCourses.map((group) => {
+                  const reviewCount = group.allReviews.length;
+                  const latestReview = group.allReviews[0];
+                  const hasMultipleOptions =
+                    group.variants.length > 1 || group.allTeachers.length > 1;
 
                   return (
                     <div
-                      key={course.id}
-                      onClick={() => setSelectedCourseId(course.id)}
+                      key={group.key}
+                      onClick={() => setSelectedCourseKey(group.key)}
                       className="group bg-white rounded-2xl p-6 border border-slate-200/80 shadow-sm hover:shadow-md hover:border-[#40916c] transition-all cursor-pointer flex flex-col justify-between gap-4 relative"
                     >
-                      {isAdmin && (
-                        <div className="absolute top-3 right-3 z-10 flex items-center gap-1 bg-white/90 backdrop-blur-sm p-1 rounded-xl border border-slate-200 shadow-sm">
-                          <button
-                            onClick={(e) => openEditCourseModal(course, e)}
-                            title="編輯課程"
-                            className="p-1.5 rounded-lg text-amber-700 hover:bg-amber-100 transition"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={(e) => handleDeleteCourse(course.id, course.name, e)}
-                            title="刪除課程"
-                            className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-100 transition"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      )}
-
                       <div className="space-y-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="px-2.5 py-1 rounded-lg text-xs font-bold bg-[#e9f5ee] text-[#1b4332]">
-                            {course.category}
-                          </span>
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {group.categories.map((cat, idx) => (
+                              <span
+                                key={idx}
+                                className="px-2.5 py-1 rounded-lg text-xs font-bold bg-[#e9f5ee] text-[#1b4332]"
+                              >
+                                {cat}
+                              </span>
+                            ))}
+                          </div>
                           <span className="text-xs font-medium text-slate-500">
-                            {course.grade}・{course.group}
+                            {group.grades.join(' / ')}
                           </span>
                         </div>
 
                         <div>
-                          <h3 className="text-lg font-extrabold text-slate-900 group-hover:text-[#1b4332] transition line-clamp-1">
-                            {course.name}
-                          </h3>
+                          <div className="flex items-start justify-between gap-2">
+                            <h3 className="text-lg font-extrabold text-slate-900 group-hover:text-[#1b4332] transition line-clamp-1">
+                              {group.name}
+                            </h3>
+                            {hasMultipleOptions && (
+                              <span className="shrink-0 px-2 py-0.5 rounded-md text-[10px] font-bold bg-sky-50 text-sky-700 border border-sky-200">
+                                可選年級/老師
+                              </span>
+                            )}
+                          </div>
                           <p className="text-xs text-slate-500 font-medium mt-0.5 line-clamp-1">
                             授課老師：
-                            {teachersList.length > 0
-                              ? teachersList.join('、')
+                            {group.allTeachers.length > 0
+                              ? group.allTeachers.join('、')
                               : '尚未指定（依選課公告）'}
                           </p>
                         </div>
 
                         <p className="text-xs sm:text-sm text-slate-600 line-clamp-2 leading-relaxed">
-                          {course.description}
+                          {group.bestDescription}
                         </p>
 
                         <div className="flex flex-wrap gap-1.5 pt-1">
-                          {(course.teachingStyle || []).slice(0, 3).map((tag, idx) => (
+                          {group.allTags.slice(0, 3).map((tag, idx) => (
                             <span
                               key={idx}
                               className="px-2.5 py-0.5 rounded-md text-[11px] font-medium bg-slate-100 text-slate-600"
@@ -1166,7 +1624,7 @@ export default function App() {
                             {reviewCount} 則修課心得
                           </span>
                           <span className="text-[#1b4332] group-hover:translate-x-1 transition-transform">
-                            查看詳情 →
+                            {hasMultipleOptions ? '選擇年級/老師 →' : '查看詳情 →'}
                           </span>
                         </div>
                       </div>
@@ -1213,7 +1671,7 @@ export default function App() {
               <div>
                 <h3 className="text-lg font-extrabold text-slate-900">分享你的修課心得</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  免登入帳號，直接選擇課程與授課老師就能造福學弟妹！
+                  免登入帳號，直接選擇課程、開課年級與授課老師就能造福學弟妹！
                 </p>
               </div>
               <button
@@ -1243,7 +1701,7 @@ export default function App() {
               <form onSubmit={handleAddReview} className="space-y-4">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    1. 選擇你修過的課程 *
+                    1. 選擇你修過的課程（含開課年級） *
                   </label>
                   <select
                     value={reviewForm.courseId}
@@ -1256,7 +1714,7 @@ export default function App() {
                     </option>
                     {courses.map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.name}（{c.category}）
+                        {c.name}（{c.grade}・{c.category}）
                       </option>
                     ))}
                   </select>
@@ -1393,7 +1851,7 @@ export default function App() {
         </div>
       )}
 
-      {/* ================= 彈窗 2：新增一門松高課程 ================= */}
+      {/* ================= 彈窗 2：新增一門松高課程（自動偵測並合併完全相同的課程） ================= */}
       {isAddCourseOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-5 my-8">
@@ -1401,7 +1859,7 @@ export default function App() {
               <div>
                 <h3 className="text-lg font-extrabold text-slate-900">新增松山高中課程</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  找不到你想分享的課嗎？直接建檔讓全校同學都能看到！
+                  若課名、類別與年級完全相同，系統會自動合併老師名單不重複建檔！
                 </p>
               </div>
               <button
@@ -1520,7 +1978,7 @@ export default function App() {
                   className="px-5 py-2.5 rounded-xl text-xs font-bold bg-[#1b4332] hover:bg-[#2d6a4f] text-white flex items-center gap-1.5 shadow-sm disabled:opacity-50"
                 >
                   <FolderPlus className="w-3.5 h-3.5" />
-                  {isSubmitting ? '建立中...' : '確認新增課程'}
+                  {isSubmitting ? '處理中...' : '確認新增課程'}
                 </button>
               </div>
             </form>
@@ -1545,7 +2003,7 @@ export default function App() {
               </button>
             </div>
             <p className="text-xs text-slate-500">
-              登入後可管理「修課學期選項」、編輯課程名稱與授課老師，或刪除不適當的留言。
+              登入後可管理學期選項、一鍵合併重複課程、編輯課程資料或刪除不當留言。
             </p>
             <form onSubmit={handleAdminLogin} className="space-y-3">
               <input
