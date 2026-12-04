@@ -19,10 +19,11 @@ import {
   Edit3,
   Trash2,
   Users,
-  Filter,
   Calendar,
   Layers,
-  GitMerge
+  GitMerge,
+  Flag,
+  Check
 } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
@@ -53,6 +54,9 @@ const MANUAL_FIREBASE_CONFIG = {
 // 管理員後台預設密碼（你可自行修改引號內的密碼）
 const ADMIN_PASSCODE = 'sssh2026';
 
+// 課程簡介字數上限
+const DESCRIPTION_MAX_LENGTH = 150;
+
 // 自動偵測環境並初始化 Firebase
 const hasEnvConfig = typeof __firebase_config !== 'undefined' && __firebase_config;
 const hasManualConfig = Boolean(MANUAL_FIREBASE_CONFIG.apiKey && MANUAL_FIREBASE_CONFIG.projectId);
@@ -67,7 +71,6 @@ const auth = app ? getAuth(app) : null;
 const db = app ? getFirestore(app) : null;
 const appId = typeof __app_id !== 'undefined' ? __app_id : 'keke-sssh-prod';
 
-// 預設學期選項（已加入 115-2 與 115-1，且管理員後台可隨時新增修改）
 const DEFAULT_SEMESTERS = ['115-2', '115-1', '114-2', '114-1', '113-2', '113-1'];
 
 const INITIAL_COURSES = [];
@@ -76,15 +79,24 @@ const FILTER_TABS = ['全部課程', '多元選修', '加深加廣', '部定必�
 
 const GRADE_ORDER = { '高一': 1, '高二': 2, '高三': 3 };
 
-// 標準化課程名稱（去除前後與多餘空白、轉小寫，用於比對是否為同一門課）
+const DEFAULT_PLACEHOLDER_DESC = '松山高中選修課程，歡迎修過課的學長姐補充上課方式與心得！';
+
+// 標準化課程名稱
 const normalizeCourseName = (name) => (name || '').trim().replace(/\s+/g, ' ').toLowerCase();
 
-// 工具函式：取得單筆課程文件的老師陣列（相容舊資料格式）
+// 取得單筆課程文件的老師陣列（自動過濾掉「依學校選課公告為準」或空值）
 const getCourseTeachers = (course) => {
   if (Array.isArray(course.teachers) && course.teachers.length > 0) {
-    return course.teachers;
+    return course.teachers.filter(
+      (t) => t && t.trim() && !t.includes('依學校選課公告') && !t.includes('尚未指定')
+    );
   }
-  if (course.teacher && course.teacher.trim() && course.teacher !== '依學校選課公告為準') {
+  if (
+    course.teacher &&
+    course.teacher.trim() &&
+    !course.teacher.includes('依學校選課公告') &&
+    !course.teacher.includes('尚未指定')
+  ) {
     return [course.teacher.trim()];
   }
   return [];
@@ -95,13 +107,14 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [courses, setCourses] = useState([]);
   const [semesters, setSemesters] = useState(DEFAULT_SEMESTERS);
+  const [bugReports, setBugReports] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const isCloudConnected = Boolean(db && user);
 
-  // 介面導航與篩選狀態（改用標準化課程名稱作為群組主鍵，支援跨年級同課名切換）
+  // 介面導航與篩選狀態
   const [selectedCourseKey, setSelectedCourseKey] = useState(null);
-  const [selectedVariantId, setSelectedVariantId] = useState('ALL'); // 課程內頁：年級/班群版本切換
-  const [selectedTeacherFilter, setSelectedTeacherFilter] = useState('全部老師'); // 課程內頁：授課老師切換
+  const [selectedVariantId, setSelectedVariantId] = useState('ALL'); // 上排：年級/班別版本切換
+  const [selectedTeacherFilter, setSelectedTeacherFilter] = useState(null); // 下排：授課老師分頁（捨棄「全部老師」選項）
 
   const [searchQuery, setSearchQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState('全部課程');
@@ -112,11 +125,14 @@ export default function App() {
   const [adminInputPassword, setAdminInputPassword] = useState('');
   const [isSemesterModalOpen, setIsSemesterModalOpen] = useState(false);
   const [newSemesterInput, setNewSemesterInput] = useState('');
+  const [isReportsAdminOpen, setIsReportsAdminOpen] = useState(false);
 
   // 彈窗狀態
   const [isContributeOpen, setIsContributeOpen] = useState(false);
+  const [isCourseLockedInReview, setIsCourseLockedInReview] = useState(false); // 是否鎖定只能填當下課程
   const [isAddCourseOpen, setIsAddCourseOpen] = useState(false);
   const [editingCourse, setEditingCourse] = useState(null);
+  const [isBugReportOpen, setIsBugReportOpen] = useState(false);
 
   // Toast 提示訊息
   const [toast, setToast] = useState(null);
@@ -155,6 +171,14 @@ export default function App() {
     description: ''
   });
 
+  // 表單狀態：錯誤回報
+  const [bugForm, setBugForm] = useState({
+    category: '課程資訊有誤',
+    relatedCourse: '',
+    description: '',
+    contact: ''
+  });
+
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const showToast = (message, type = 'success') => {
@@ -164,20 +188,16 @@ export default function App() {
     }, 4500);
   };
 
-  // 1. 背景自動匿名連線與即時同步課程清單、學期設定
+  // 1. 背景自動匿名連線與即時同步課程清單、學期設定、錯誤回報
   useEffect(() => {
     if (!auth || !db) {
       try {
         const savedLocal = localStorage.getItem('keke_sssh_local_courses');
-        if (savedLocal) {
-          setCourses(JSON.parse(savedLocal));
-        } else {
-          setCourses(INITIAL_COURSES);
-        }
+        if (savedLocal) setCourses(JSON.parse(savedLocal));
         const savedSemesters = localStorage.getItem('keke_sssh_local_semesters');
-        if (savedSemesters) {
-          setSemesters(JSON.parse(savedSemesters));
-        }
+        if (savedSemesters) setSemesters(JSON.parse(savedSemesters));
+        const savedReports = localStorage.getItem('keke_sssh_local_reports');
+        if (savedReports) setBugReports(JSON.parse(savedReports));
       } catch {
         setCourses(INITIAL_COURSES);
       }
@@ -187,6 +207,7 @@ export default function App() {
 
     let unsubscribeCourses = null;
     let unsubscribeSettings = null;
+    let unsubscribeReports = null;
 
     const initApp = async () => {
       try {
@@ -237,12 +258,29 @@ export default function App() {
           console.error('讀取學期設定失敗:', error);
         }
       );
+
+      const reportsCol = collection(db, 'artifacts', appId, 'public', 'data', 'bug_reports');
+      unsubscribeReports = onSnapshot(
+        reportsCol,
+        (snapshot) => {
+          const loadedReports = snapshot.docs.map((d) => ({
+            id: d.id,
+            ...d.data()
+          }));
+          loadedReports.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          setBugReports(loadedReports);
+        },
+        (error) => {
+          console.error('讀取錯誤回報失敗:', error);
+        }
+      );
     });
 
     return () => {
       unsubscribeAuth();
       if (unsubscribeCourses) unsubscribeCourses();
       if (unsubscribeSettings) unsubscribeSettings();
+      if (unsubscribeReports) unsubscribeReports();
     };
   }, []);
 
@@ -258,7 +296,19 @@ export default function App() {
     });
   };
 
-  // 偵測資料庫中是否有「完全重複（課名＋類別＋年級皆相同）」的課程群組
+  const updateLocalReports = (updater) => {
+    setBugReports((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      try {
+        localStorage.setItem('keke_sssh_local_reports', JSON.stringify(next));
+      } catch (e) {
+        console.error(e);
+      }
+      return next;
+    });
+  };
+
+  // 偵測資料庫中是否有「課名＋類別＋年級皆相同」的重複課程群組
   const duplicateGroups = useMemo(() => {
     const map = new Map();
     courses.forEach((c) => {
@@ -269,7 +319,7 @@ export default function App() {
     return Array.from(map.values()).filter((group) => group.length > 1);
   }, [courses]);
 
-  // 管理員功能：一鍵合併所有「課名＋類別＋年級」完全相同的重複課程
+  // 管理員功能：一鍵合併歷史重複課程（簡介空一行無損附加，老師自動合併）
   const handleMergeAllDuplicates = async () => {
     if (duplicateGroups.length === 0) {
       showToast('目前資料庫沒有發現完全重複的課程喔！', 'success');
@@ -279,27 +329,34 @@ export default function App() {
     setIsSubmitting(true);
     try {
       for (const group of duplicateGroups) {
-        // 保留心得數最多（或第一筆）為主課程
         const sorted = [...group].sort((a, b) => (b.reviews?.length || 0) - (a.reviews?.length || 0));
         const primary = sorted[0];
         const duplicates = sorted.slice(1);
 
         const mergedTeachers = new Set(getCourseTeachers(primary));
         const mergedTags = new Set(primary.teachingStyle || []);
-        let mergedDescription = primary.description || '';
+        const descBlocks = [];
+
+        if (primary.description && primary.description.trim() && primary.description !== DEFAULT_PLACEHOLDER_DESC) {
+          descBlocks.push(primary.description.trim());
+        }
+
         const mergedReviews = [...(primary.reviews || [])];
         const seenReviewIds = new Set(mergedReviews.map((r) => r.id));
 
         for (const dup of duplicates) {
           getCourseTeachers(dup).forEach((t) => mergedTeachers.add(t));
           (dup.teachingStyle || []).forEach((tag) => mergedTags.add(tag));
+
           if (
-            (!mergedDescription || mergedDescription.includes('歡迎修過課的學長姐補充')) &&
             dup.description &&
-            !dup.description.includes('歡迎修過課的學長姐補充')
+            dup.description.trim() &&
+            dup.description !== DEFAULT_PLACEHOLDER_DESC &&
+            !descBlocks.includes(dup.description.trim())
           ) {
-            mergedDescription = dup.description;
+            descBlocks.push(dup.description.trim());
           }
+
           (dup.reviews || []).forEach((r) => {
             if (!seenReviewIds.has(r.id)) {
               seenReviewIds.add(r.id);
@@ -307,6 +364,9 @@ export default function App() {
             }
           });
         }
+
+        const mergedDescription =
+          descBlocks.length > 0 ? descBlocks.join('\n\n') : primary.description || DEFAULT_PLACEHOLDER_DESC;
 
         const updatedFields = {
           teachers: Array.from(mergedTeachers),
@@ -333,7 +393,7 @@ export default function App() {
         }
       }
 
-      showToast(`已成功合併 ${duplicateGroups.length} 組重複課程，所有老師與心得皆已完整保留！`, 'success');
+      showToast(`已成功合併 ${duplicateGroups.length} 組重複課程，新內容已空一行接續保留！`, 'success');
     } catch (err) {
       console.error('合併重複課程失敗:', err);
       showToast('合併時發生錯誤，請稍後再試！', 'warning');
@@ -404,7 +464,6 @@ export default function App() {
     });
 
     const result = Array.from(groupsMap.values()).map((group) => {
-      // 依開課年級排序（高一 -> 高二 -> 高三）
       group.variants.sort(
         (a, b) => (GRADE_ORDER[a.grade] || 99) - (GRADE_ORDER[b.grade] || 99)
       );
@@ -427,10 +486,9 @@ export default function App() {
         }))
       );
 
-      // 挑選出最完整的一段課程簡介作為總覽簡介
       const bestDescription =
         group.variants.find(
-          (v) => v.description && !v.description.includes('歡迎修過課的學長姐補充')
+          (v) => v.description && v.description !== DEFAULT_PLACEHOLDER_DESC
         )?.description ||
         group.variants[0]?.description ||
         '';
@@ -451,10 +509,9 @@ export default function App() {
     return result;
   }, [courses]);
 
-  // 切換課程群組時，重置內頁的年級版本與老師篩選器
+  // 切換課程群組時，重置上排年級版本；下排老師分頁自動選中第一位老師（若有老師的話）
   useEffect(() => {
     setSelectedVariantId('ALL');
-    setSelectedTeacherFilter('全部老師');
   }, [selectedCourseKey]);
 
   // 首頁搜尋與分類篩選
@@ -482,14 +539,14 @@ export default function App() {
     return groupedCourses.find((g) => g.key === selectedCourseKey) || null;
   }, [groupedCourses, selectedCourseKey]);
 
-  // 課程內頁：根據使用者點選的「年級/班別版本」決定目前展示的課程子版本
+  // 上排選中的年級/類別版本
   const currentVariant = useMemo(() => {
     if (!activeCourseGroup) return null;
     if (selectedVariantId === 'ALL') return null;
     return activeCourseGroup.variants.find((v) => v.id === selectedVariantId) || null;
   }, [activeCourseGroup, selectedVariantId]);
 
-  // 課程內頁：在目前選定的年級版本下，可用的授課老師清單
+  // 下排可用的授課老師清單（捨棄「全部老師」選項，直接列出具體老師分頁）
   const availableTeachersInView = useMemo(() => {
     if (!activeCourseGroup) return [];
     const targetVariants = currentVariant ? [currentVariant] : activeCourseGroup.variants;
@@ -507,7 +564,18 @@ export default function App() {
     return Array.from(teacherSet);
   }, [activeCourseGroup, currentVariant]);
 
-  // 課程內頁：經過「年級版本」與「授課老師」雙重篩選後的心得列表
+  // 當課程或年級版本改變時，自動將下排老師分頁選中第一位老師（若無老師則為 null）
+  useEffect(() => {
+    if (availableTeachersInView.length > 0) {
+      setSelectedTeacherFilter((prev) =>
+        prev && availableTeachersInView.includes(prev) ? prev : availableTeachersInView[0]
+      );
+    } else {
+      setSelectedTeacherFilter(null);
+    }
+  }, [availableTeachersInView]);
+
+  // 課程內頁：經過上排（年級版本）與下排（具體老師分頁）篩選後的心得列表
   const filteredReviews = useMemo(() => {
     if (!activeCourseGroup) return [];
     let list = activeCourseGroup.allReviews;
@@ -516,15 +584,22 @@ export default function App() {
       list = list.filter((r) => r._variantId === selectedVariantId);
     }
 
-    if (selectedTeacherFilter !== '全部老師') {
-      list = list.filter((r) => (r.teacher || '未指定老師') === selectedTeacherFilter);
+    // 若下排有選定某位具體老師，則顯示該位老師的心得（以及早期未標註老師的心得，避免舊留言消失）
+    if (selectedTeacherFilter) {
+      list = list.filter(
+        (r) =>
+          r.teacher === selectedTeacherFilter ||
+          (availableTeachersInView.length === 1 && (!r.teacher || r.teacher === '未指定老師'))
+      );
     }
 
     return list;
-  }, [activeCourseGroup, selectedVariantId, selectedTeacherFilter]);
+  }, [activeCourseGroup, selectedVariantId, selectedTeacherFilter, availableTeachersInView]);
 
-  // 開啟「分享心得」彈窗，自動帶入使用者目前正在瀏覽的年級版本與老師
-  const openContributeModal = (preselectedCourseId = null, preselectedTeacher = null) => {
+  // 開啟「分享心得」彈窗
+  // - 若從單一課程內頁點擊（lockCourse = true），鎖定當下課程不可切換成別門課
+  // - 若從首頁右上角點擊（lockCourse = false），保留下拉選單選課
+  const openContributeModal = (preselectedCourseId = null, lockCourse = false) => {
     let targetId = preselectedCourseId;
 
     if (!targetId && activeCourseGroup) {
@@ -541,19 +616,18 @@ export default function App() {
     const teachers = targetCourse ? getCourseTeachers(targetCourse) : [];
 
     let initialTeacherChoice = '未指定 / 忘記老師';
-    if (preselectedTeacher && preselectedTeacher !== '全部老師') {
-      initialTeacherChoice = preselectedTeacher;
-    } else if (selectedTeacherFilter !== '全部老師') {
+    if (selectedTeacherFilter && teachers.includes(selectedTeacherFilter)) {
       initialTeacherChoice = selectedTeacherFilter;
     } else if (teachers.length > 0) {
       initialTeacherChoice = teachers[0];
     }
 
+    setIsCourseLockedInReview(lockCourse);
     setReviewForm({
       courseId: targetId,
       teacherChoice: initialTeacherChoice,
       customTeacher: '',
-      semester: semesters[0] || '115-1',
+      semester: semesters[0] || '115-2',
       grade: targetCourse?.grade || '高二',
       author: '',
       comment: ''
@@ -609,6 +683,7 @@ export default function App() {
       comment: reviewForm.comment.trim()
     };
 
+    // 若原本課程沒有老師、或填寫了新老師，直接合併進該門課的老師清單
     const existingTeachers = getCourseTeachers(targetCourse);
     const updatedTeachers =
       finalTeacher !== '未指定老師' && !existingTeachers.includes(finalTeacher)
@@ -627,6 +702,7 @@ export default function App() {
       );
       setIsSubmitting(false);
       setIsContributeOpen(false);
+      if (finalTeacher !== '未指定老師') setSelectedTeacherFilter(finalTeacher);
       showToast('感謝分享！你的修課心得已發佈（單機暫存模式）🎉', 'success');
       return;
     }
@@ -639,6 +715,7 @@ export default function App() {
       });
 
       setIsContributeOpen(false);
+      if (finalTeacher !== '未指定老師') setSelectedTeacherFilter(finalTeacher);
       showToast('感謝分享！你的修課心得已成功發佈到全校資料庫 🎉', 'success');
     } catch (err) {
       console.error('送出心得失敗:', err);
@@ -648,7 +725,10 @@ export default function App() {
     }
   };
 
-  // 新增一門松高課程（含：課程名稱 + 課程類別 + 開課年級 皆相同時自動合併！）
+  // 新增一門松高課程：
+  // 1. 課名＋類別＋年級完全相同時：原本內容完全不刪改，新簡介空一行（\n\n）直接附加在後面讓後台編輯；
+  //    若原本沒填老師而後來補填了老師，直接合併老師名單！
+  // 2. 課程簡介上限 150 字
   const handleAddCourse = async (e) => {
     e.preventDefault();
     if (!courseForm.name.trim()) {
@@ -659,6 +739,7 @@ export default function App() {
     setIsSubmitting(true);
     const trimmedName = courseForm.name.trim().replace(/\s+/g, ' ');
     const normName = normalizeCourseName(trimmedName);
+    const trimmedNewDesc = courseForm.description.trim().slice(0, DESCRIPTION_MAX_LENGTH);
 
     const tagsArray = courseForm.teachingStyleText
       .split(/[,，、\s]+/)
@@ -671,7 +752,7 @@ export default function App() {
       .filter(Boolean)
       .map((t) => (t.includes('老師') ? t : `${t} 老師`));
 
-    // 【核心防呆】檢查是否已有「課程名稱 + 課程類別 + 開課年級」完全相同的課程
+    // 檢查是否已有「課程名稱 + 課程類別 + 開課年級」完全相同的課程
     const exactMatchCourse = courses.find(
       (c) =>
         normalizeCourseName(c.name) === normName &&
@@ -680,7 +761,7 @@ export default function App() {
     );
 
     if (exactMatchCourse) {
-      // 自動把新填寫的老師、標籤合併進原本那門課
+      // 老師名單：若原本沒老師或有新老師，直接無重複合併
       const mergedTeachers = Array.from(
         new Set([...getCourseTeachers(exactMatchCourse), ...teachersArray])
       );
@@ -688,12 +769,16 @@ export default function App() {
         new Set([...(exactMatchCourse.teachingStyle || []), ...tagsArray])
       );
 
-      let updatedDescription = exactMatchCourse.description;
-      if (
-        courseForm.description.trim() &&
-        (!updatedDescription || updatedDescription.includes('歡迎修過課的學長姐補充'))
-      ) {
-        updatedDescription = courseForm.description.trim();
+      // 課程簡介：保留原本內容不調整，若有新填寫的簡介則空一行（\n\n）直接附加在後面，供後台手動編輯
+      const existingDesc = (exactMatchCourse.description || '').trim();
+      let updatedDescription = existingDesc;
+
+      if (trimmedNewDesc) {
+        if (!existingDesc || existingDesc === DEFAULT_PLACEHOLDER_DESC) {
+          updatedDescription = trimmedNewDesc;
+        } else if (!existingDesc.includes(trimmedNewDesc)) {
+          updatedDescription = `${existingDesc}\n\n${trimmedNewDesc}`;
+        }
       }
 
       if (!isCloudConnected) {
@@ -726,7 +811,7 @@ export default function App() {
             description: updatedDescription
           });
         } catch (err) {
-          console.error('自動合併課程失敗:', err);
+          console.error('合併課程失敗:', err);
           setIsSubmitting(false);
           showToast('合併課程資料時發生錯誤，請稍後再試！', 'warning');
           return;
@@ -737,6 +822,9 @@ export default function App() {
       setIsAddCourseOpen(false);
       setSelectedCourseKey(normName);
       setSelectedVariantId(exactMatchCourse.id);
+      if (teachersArray.length > 0) {
+        setSelectedTeacherFilter(teachersArray[0]);
+      }
       setCourseForm({
         name: '',
         teachersText: '',
@@ -747,13 +835,13 @@ export default function App() {
         description: ''
       });
       showToast(
-        `資料庫已有「${exactMatchCourse.grade}・${exactMatchCourse.category}・${exactMatchCourse.name}」，已自動為你合併授課老師並跳轉至課程頁面！`,
+        `已合併至既有的「${exactMatchCourse.grade}・${exactMatchCourse.name}」，新內容已空一行附在後方供後台整理！`,
         'success'
       );
       return;
     }
 
-    // 若沒有完全重複，則建立新課程文件（若同課名但不同年級/類別，首頁也會自動聚合在同張卡並提供切換！）
+    // 若沒有完全重複，建立新課程文件
     const newCourseData = {
       name: trimmedName,
       teachers: teachersArray,
@@ -761,9 +849,7 @@ export default function App() {
       grade: courseForm.grade,
       group: courseForm.group,
       teachingStyle: tagsArray.length > 0 ? tagsArray : ['依課堂公告'],
-      description:
-        courseForm.description.trim() ||
-        '松山高中選修課程，歡迎修過課的學長姐補充上課方式與心得！',
+      description: trimmedNewDesc || DEFAULT_PLACEHOLDER_DESC,
       reviews: []
     };
 
@@ -787,7 +873,7 @@ export default function App() {
       });
       showToast(
         hasSameNameDifferentVariant
-          ? `已新增「${newCourseData.grade}・${newCourseData.name}」，並自動與同名課程整合切換！`
+          ? `已新增「${newCourseData.grade}・${newCourseData.name}」分頁！`
           : `已建立新課程「${newCourseData.name}」（單機暫存模式）！`,
         'success'
       );
@@ -811,7 +897,7 @@ export default function App() {
       });
       showToast(
         hasSameNameDifferentVariant
-          ? `已新增「${newCourseData.grade}・${newCourseData.name}」，點進課程即可自由切換不同年級與老師！`
+          ? `已新增「${newCourseData.grade}・${newCourseData.name}」分頁，點進課程即可自由切換！`
           : `已為松高資料庫建立新課程「${newCourseData.name}」！`,
         'success'
       );
@@ -840,7 +926,7 @@ export default function App() {
     setEditingCourse(course);
   };
 
-  // 管理員：儲存課程編輯
+  // 管理員：儲存課程編輯（簡介同樣限制 150 字上限）
   const handleSaveCourseEdit = async (e) => {
     e.preventDefault();
     if (!editForm.name.trim()) {
@@ -867,7 +953,7 @@ export default function App() {
       grade: editForm.grade,
       group: editForm.group,
       teachingStyle: tagsArray.length > 0 ? tagsArray : ['依課堂公告'],
-      description: editForm.description.trim()
+      description: editForm.description.trim().slice(0, DESCRIPTION_MAX_LENGTH)
     };
 
     if (!isCloudConnected) {
@@ -940,6 +1026,82 @@ export default function App() {
     }
   };
 
+  // 送出錯誤回報
+  const handleSubmitBugReport = async (e) => {
+    e.preventDefault();
+    if (!bugForm.description.trim()) {
+      showToast('請描述你遇到的問題或需要修正的內容喔！', 'warning');
+      return;
+    }
+
+    setIsSubmitting(true);
+    const newReport = {
+      category: bugForm.category,
+      relatedCourse: bugForm.relatedCourse.trim(),
+      description: bugForm.description.trim(),
+      contact: bugForm.contact.trim() || '匿名松高同學',
+      resolved: false,
+      createdAt: Date.now()
+    };
+
+    if (!isCloudConnected) {
+      updateLocalReports((prev) => [{ id: `rep_${Date.now()}`, ...newReport }, ...prev]);
+      setIsSubmitting(false);
+      setIsBugReportOpen(false);
+      setBugForm({ category: '課程資訊有誤', relatedCourse: '', description: '', contact: '' });
+      showToast('感謝回報！管理員已收到你的意見（單機模式）💌', 'success');
+      return;
+    }
+
+    try {
+      const reportsCol = collection(db, 'artifacts', appId, 'public', 'data', 'bug_reports');
+      await addDoc(reportsCol, newReport);
+      setIsBugReportOpen(false);
+      setBugForm({ category: '課程資訊有誤', relatedCourse: '', description: '', contact: '' });
+      showToast('感謝回報！管理員後台已收到你的問題與建議 💌', 'success');
+    } catch (err) {
+      console.error('送出錯誤回報失敗:', err);
+      showToast('送出回報時發生錯誤，請稍後再試！', 'warning');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  // 管理員：標記錯誤回報已處理 / 未處理
+  const handleToggleReportResolved = async (report) => {
+    const nextStatus = !report.resolved;
+    if (!isCloudConnected) {
+      updateLocalReports((prev) =>
+        prev.map((r) => (r.id === report.id ? { ...r, resolved: nextStatus } : r))
+      );
+      return;
+    }
+
+    try {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'bug_reports', report.id), {
+        resolved: nextStatus
+      });
+    } catch (err) {
+      console.error('更新回報狀態失敗:', err);
+    }
+  };
+
+  // 管理員：刪除單筆錯誤回報
+  const handleDeleteReport = async (reportId) => {
+    if (!isCloudConnected) {
+      updateLocalReports((prev) => prev.filter((r) => r.id !== reportId));
+      showToast('已刪除該筆回報紀錄', 'success');
+      return;
+    }
+
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'bug_reports', reportId));
+      showToast('已刪除該筆回報紀錄', 'success');
+    } catch (err) {
+      console.error('刪除回報失敗:', err);
+    }
+  };
+
   const handleAdminLogin = (e) => {
     e.preventDefault();
     if (adminInputPassword === ADMIN_PASSCODE) {
@@ -957,7 +1119,12 @@ export default function App() {
     [courses]
   );
 
-  // 課程詳情頁上方要展示的資料（依據目前選擇的「全部年級」或「單一年級版本」動態切換）
+  const unresolvedReportsCount = useMemo(
+    () => bugReports.filter((r) => !r.resolved).length,
+    [bugReports]
+  );
+
+  // 課程詳情頁上方要展示的資料
   const activeDisplayInfo = useMemo(() => {
     if (!activeCourseGroup) return null;
     if (currentVariant) {
@@ -967,8 +1134,7 @@ export default function App() {
         groups: [currentVariant.group],
         teachers: getCourseTeachers(currentVariant),
         tags: currentVariant.teachingStyle || [],
-        description: currentVariant.description,
-        reviewCount: (currentVariant.reviews || []).length
+        description: currentVariant.description
       };
     }
     return {
@@ -977,8 +1143,7 @@ export default function App() {
       groups: activeCourseGroup.groups,
       teachers: activeCourseGroup.allTeachers,
       tags: activeCourseGroup.allTags,
-      description: activeCourseGroup.bestDescription,
-      reviewCount: activeCourseGroup.allReviews.length
+      description: activeCourseGroup.bestDescription
     };
   }, [activeCourseGroup, currentVariant]);
 
@@ -1007,7 +1172,7 @@ export default function App() {
             </div>
           </button>
 
-          <div className="flex items-center gap-2 sm:gap-3">
+          <div className="flex items-center gap-2 sm:gap-2.5">
             {isAdmin && (
               <>
                 {duplicateGroups.length > 0 && (
@@ -1021,6 +1186,18 @@ export default function App() {
                   </button>
                 )}
                 <button
+                  onClick={() => setIsReportsAdminOpen(true)}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-orange-200 text-orange-950 hover:bg-white transition shadow-sm relative"
+                >
+                  <Flag className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">錯誤回報</span>
+                  {unresolvedReportsCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-rose-600 text-white text-[10px]">
+                      {unresolvedReportsCount}
+                    </span>
+                  )}
+                </button>
+                <button
                   onClick={() => setIsSemesterModalOpen(true)}
                   className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-sky-200 text-sky-950 hover:bg-white transition shadow-sm"
                 >
@@ -1032,11 +1209,11 @@ export default function App() {
                     setIsAdmin(false);
                     showToast('已退出管理員模式', 'success');
                   }}
+                  title="登出管理員模式"
                   className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-amber-500 text-slate-900 hover:bg-amber-400 transition shadow-sm"
                 >
                   <Unlock className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">管理中 (登出)</span>
-                  <span className="sm:hidden">登出</span>
+                  <span className="hidden sm:inline">登出</span>
                 </button>
               </>
             )}
@@ -1050,7 +1227,18 @@ export default function App() {
             </button>
 
             <button
-              onClick={() => openContributeModal()}
+              onClick={() => {
+                // 若正在單一課程內頁，鎖定該課程；若在首頁則開放下拉選單選課
+                if (selectedCourseKey && activeCourseGroup) {
+                  const targetId =
+                    selectedVariantId !== 'ALL'
+                      ? selectedVariantId
+                      : activeCourseGroup.variants[0]?.id;
+                  openContributeModal(targetId, true);
+                } else {
+                  openContributeModal(null, false);
+                }
+              }}
               className="flex items-center gap-1.5 px-3.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-bold bg-[#d8f3dc] text-[#1b4332] hover:bg-white shadow-sm transition transform active:scale-95"
             >
               <PlusCircle className="w-4 h-4" />
@@ -1090,7 +1278,7 @@ export default function App() {
 
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
         {selectedCourseKey && activeCourseGroup && activeDisplayInfo ? (
-          /* ================= 視圖 B：單一課程詳情（支援不同年級/類別與不同老師自由切換） ================= */
+          /* ================= 視圖 B：單一課程詳情（上下兩排分頁切換） ================= */
           <div className="space-y-6">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <button
@@ -1112,7 +1300,7 @@ export default function App() {
                         className="inline-flex items-center gap-1.5 text-xs font-bold bg-amber-100 text-amber-900 hover:bg-amber-200 px-3 py-2 rounded-xl border border-amber-300 transition"
                       >
                         <Edit3 className="w-3.5 h-3.5" />
-                        編輯此年級課程
+                        編輯此課程資料
                       </button>
                       <button
                         onClick={(e) => {
@@ -1126,33 +1314,30 @@ export default function App() {
                         className="inline-flex items-center gap-1.5 text-xs font-bold bg-rose-100 text-rose-800 hover:bg-rose-200 px-3 py-2 rounded-xl border border-rose-300 transition"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
-                        刪除此年級課程
+                        刪除此課程版本
                       </button>
                     </>
                   ) : (
                     <span className="text-xs text-amber-800 bg-amber-50 px-3 py-1.5 rounded-xl border border-amber-200">
-                      提示：點選下方特定年級頁籤即可單獨編輯或刪除該年級版本
+                      提示：點選下方特定年級分頁即可單獨編輯或整理合併的課程簡介
                     </span>
                   )}
                 </div>
               )}
             </div>
 
-            {/* 雙層進階選擇器面板：年級/類別切換 + 授課老師切換 */}
+            {/* 上下兩排切換面板：上排開課年級分頁、下排授課老師分頁（已捨棄「全部老師」選項） */}
             {(activeCourseGroup.variants.length > 1 || availableTeachersInView.length > 0) && (
               <div className="bg-white rounded-2xl p-4 sm:p-5 border border-[#b7e4c7] shadow-xs space-y-3.5">
-                {/* 第一排：不同年級或課程類別切換 */}
+                {/* 上排：開課年級 / 類別分頁 */}
                 {activeCourseGroup.variants.length > 1 && (
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-bold text-[#1b4332] flex items-center gap-1.5 min-w-[96px]">
                       <Layers className="w-4 h-4 text-[#2d6a4f]" />
-                      開課年級版本：
+                      開課年級分頁：
                     </span>
                     <button
-                      onClick={() => {
-                        setSelectedVariantId('ALL');
-                        setSelectedTeacherFilter('全部老師');
-                      }}
+                      onClick={() => setSelectedVariantId('ALL')}
                       className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
                         selectedVariantId === 'ALL'
                           ? 'bg-[#1b4332] text-white shadow-xs'
@@ -1166,10 +1351,7 @@ export default function App() {
                       return (
                         <button
                           key={variant.id}
-                          onClick={() => {
-                            setSelectedVariantId(variant.id);
-                            setSelectedTeacherFilter('全部老師');
-                          }}
+                          onClick={() => setSelectedVariantId(variant.id)}
                           className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
                             isSelected
                               ? 'bg-[#1b4332] text-white shadow-xs'
@@ -1183,23 +1365,13 @@ export default function App() {
                   </div>
                 )}
 
-                {/* 第二排：不同授課老師切換 */}
+                {/* 下排：不同授課老師分頁（直接切換具體老師，無「全部老師」選項） */}
                 {availableTeachersInView.length > 0 && (
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-bold text-[#1b4332] flex items-center gap-1.5 min-w-[96px]">
                       <Users className="w-4 h-4 text-[#2d6a4f]" />
-                      授課老師分流：
+                      授課老師分頁：
                     </span>
-                    <button
-                      onClick={() => setSelectedTeacherFilter('全部老師')}
-                      className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
-                        selectedTeacherFilter === '全部老師'
-                          ? 'bg-[#2d6a4f] text-white shadow-xs'
-                          : 'bg-slate-50 text-slate-700 hover:bg-slate-100 border border-slate-200'
-                      }`}
-                    >
-                      全部老師
-                    </button>
                     {availableTeachersInView.map((teacherName) => (
                       <button
                         key={teacherName}
@@ -1218,7 +1390,7 @@ export default function App() {
               </div>
             )}
 
-            {/* 課程基本資訊卡片（會隨上方年級版本切換動態顯示對應簡介與班群） */}
+            {/* 課程基本資訊卡片 */}
             <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200/80 shadow-sm relative overflow-hidden">
               <div className="absolute top-0 right-0 w-40 h-40 bg-[#d8f3dc]/40 rounded-bl-full -z-0 pointer-events-none" />
 
@@ -1250,10 +1422,7 @@ export default function App() {
                         {activeDisplayInfo.teachers.map((t, idx) => (
                           <button
                             key={idx}
-                            onClick={() =>
-                              setSelectedTeacherFilter((prev) => (prev === t ? '全部老師' : t))
-                            }
-                            title="點擊可篩選這位老師的心得"
+                            onClick={() => setSelectedTeacherFilter(t)}
                             className={`px-2.5 py-0.5 rounded-lg font-semibold text-xs border transition ${
                               selectedTeacherFilter === t
                                 ? 'bg-[#1b4332] text-white border-[#1b4332]'
@@ -1269,7 +1438,8 @@ export default function App() {
                     )}
                   </div>
 
-                  <p className="text-slate-600 text-sm sm:text-base leading-relaxed pt-1">
+                  {/* 支援空一行顯示合併後的多段簡介 */}
+                  <p className="text-slate-600 text-sm sm:text-base leading-relaxed pt-1 whitespace-pre-line">
                     {activeDisplayInfo.description}
                   </p>
 
@@ -1287,7 +1457,7 @@ export default function App() {
 
                 <div className="bg-[#f4f9f6] border border-[#b7e4c7] rounded-2xl p-5 flex flex-col items-center justify-center text-center min-w-[210px] shrink-0">
                   <span className="text-xs font-semibold text-[#2d6a4f] uppercase tracking-wider">
-                    {currentVariant ? `${currentVariant.grade}版本回饋` : '全校累積真實回饋'}
+                    {selectedTeacherFilter ? `${selectedTeacherFilter} 回饋` : '真實修課回饋'}
                   </span>
                   <div className="text-4xl font-black text-[#1b4332] my-1">
                     {filteredReviews.length}
@@ -1296,7 +1466,8 @@ export default function App() {
                   <button
                     onClick={() =>
                       openContributeModal(
-                        currentVariant ? currentVariant.id : activeCourseGroup.variants[0]?.id
+                        currentVariant ? currentVariant.id : activeCourseGroup.variants[0]?.id,
+                        true // 在課程內頁點擊時，鎖定只能填寫當下點選的課程！
                       )
                     }
                     className="mt-3 w-full py-2.5 px-4 rounded-xl bg-[#1b4332] hover:bg-[#2d6a4f] text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition"
@@ -1314,35 +1485,26 @@ export default function App() {
                 <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
                   <MessageSquare className="w-5 h-5 text-[#1b4332]" />
                   修課心得與選課建議 ({filteredReviews.length})
-                  {(selectedVariantId !== 'ALL' || selectedTeacherFilter !== '全部老師') && (
-                    <span className="text-xs font-medium text-[#2d6a4f] bg-[#e9f5ee] px-2.5 py-1 rounded-full">
-                      已套用篩選條件
+                  {selectedTeacherFilter && (
+                    <span className="text-xs font-bold text-[#1b4332] bg-[#d8f3dc] px-2.5 py-1 rounded-full">
+                      目前檢視：{selectedTeacherFilter}
                     </span>
                   )}
                 </h2>
-
-                {(selectedVariantId !== 'ALL' || selectedTeacherFilter !== '全部老師') && (
-                  <button
-                    onClick={() => {
-                      setSelectedVariantId('ALL');
-                      setSelectedTeacherFilter('全部老師');
-                    }}
-                    className="text-xs font-bold text-slate-500 hover:text-[#1b4332] underline"
-                  >
-                    顯示這門課的所有心得
-                  </button>
-                )}
               </div>
 
               {filteredReviews.length === 0 ? (
                 <div className="bg-white rounded-2xl p-10 text-center border border-dashed border-slate-300 space-y-3">
                   <p className="text-slate-500 text-sm">
-                    目前這個篩選條件下還沒有人留下心得，快來當第一位造福學弟妹的松高人吧！
+                    {selectedTeacherFilter
+                      ? `目前還沒有「${selectedTeacherFilter}」的修課心得，快來當第一位分享的學長姐吧！`
+                      : '這門課目前還沒有人留下心得，快來當第一位造福學弟妹的松高人吧！'}
                   </p>
                   <button
                     onClick={() =>
                       openContributeModal(
-                        currentVariant ? currentVariant.id : activeCourseGroup.variants[0]?.id
+                        currentVariant ? currentVariant.id : activeCourseGroup.variants[0]?.id,
+                        true
                       )
                     }
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1b4332] text-white text-xs font-bold hover:bg-[#2d6a4f] transition"
@@ -1409,7 +1571,7 @@ export default function App() {
             </div>
           </div>
         ) : (
-          /* ================= 視圖 A：首頁課程總覽與搜尋（同課名自動聚合為單一卡片） ================= */
+          /* ================= 視圖 A：首頁課程總覽與搜尋 ================= */
           <div className="space-y-7">
             <div className="bg-gradient-to-br from-[#1b4332] via-[#23533e] to-[#2d6a4f] rounded-3xl p-6 sm:p-10 text-white shadow-lg relative overflow-hidden">
               <div className="absolute -right-10 -bottom-10 w-64 h-64 bg-white/5 rounded-full pointer-events-none" />
@@ -1428,7 +1590,7 @@ export default function App() {
                 </h1>
 
                 <p className="text-sm sm:text-base text-[#d8f3dc]/90 leading-relaxed max-w-2xl">
-                  彙整松山高中多元選修、加深加廣與必修課程的真實上課方式、評量比例與學長姐建議。同門課不同老師或年級可點進去自由切換查看！
+                  彙整松山高中多元選修、加深加廣與必修課程的真實上課方式、評量比例與學長姐建議。同門課不同老師或年級可點進去分頁切換查看！
                 </p>
 
                 <div className="pt-2">
@@ -1579,7 +1741,7 @@ export default function App() {
                             </h3>
                             {hasMultipleOptions && (
                               <span className="shrink-0 px-2 py-0.5 rounded-md text-[10px] font-bold bg-sky-50 text-sky-700 border border-sky-200">
-                                可選年級/老師
+                                多分頁可切換
                               </span>
                             )}
                           </div>
@@ -1624,7 +1786,7 @@ export default function App() {
                             {reviewCount} 則修課心得
                           </span>
                           <span className="text-[#1b4332] group-hover:translate-x-1 transition-transform">
-                            {hasMultipleOptions ? '選擇年級/老師 →' : '查看詳情 →'}
+                            {hasMultipleOptions ? '進入選擇分頁 →' : '查看詳情 →'}
                           </span>
                         </div>
                       </div>
@@ -1637,6 +1799,7 @@ export default function App() {
         )}
       </main>
 
+      {/* 頁尾：含錯誤回報按鈕 + 純鎖頭圖示管理員入口 */}
       <footer className="bg-white border-t border-slate-200/80 py-6 mt-12">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500">
           <div className="flex items-center gap-2">
@@ -1647,6 +1810,19 @@ export default function App() {
             <span>免註冊・免登入・友善交流</span>
             <button
               onClick={() => {
+                setBugForm((prev) => ({
+                  ...prev,
+                  relatedCourse: activeCourseGroup ? activeCourseGroup.name : ''
+                }));
+                setIsBugReportOpen(true);
+              }}
+              className="inline-flex items-center gap-1 text-slate-500 hover:text-rose-700 font-medium transition"
+            >
+              <Flag className="w-3.5 h-3.5" />
+              <span>錯誤回報</span>
+            </button>
+            <button
+              onClick={() => {
                 if (isAdmin) {
                   setIsAdmin(false);
                   showToast('已登出管理員後台', 'success');
@@ -1654,16 +1830,17 @@ export default function App() {
                   setIsAdminLoginOpen(true);
                 }
               }}
-              className="inline-flex items-center gap-1 text-slate-400 hover:text-[#1b4332] transition"
+              title={isAdmin ? '登出管理員後台' : '管理員登入'}
+              aria-label={isAdmin ? '登出管理員後台' : '管理員登入'}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-[#1b4332] hover:bg-slate-100 transition"
             >
-              {isAdmin ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
-              <span>{isAdmin ? '登出管理員' : '管理員後台'}</span>
+              {isAdmin ? <Unlock className="w-4 h-4 text-amber-600" /> : <Lock className="w-4 h-4" />}
             </button>
           </div>
         </div>
       </footer>
 
-      {/* ================= 彈窗 1：免註冊分享修課心得 ================= */}
+      {/* ================= 彈窗 1：免註冊分享修課心得（內頁鎖定課程 / 首頁保留下拉選單） ================= */}
       {isContributeOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-5 my-8">
@@ -1671,7 +1848,9 @@ export default function App() {
               <div>
                 <h3 className="text-lg font-extrabold text-slate-900">分享你的修課心得</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  免登入帳號，直接選擇課程、開課年級與授課老師就能造福學弟妹！
+                  {isCourseLockedInReview
+                    ? '已為你鎖定目前瀏覽的課程，避免誤選到其他課程！'
+                    : '免登入帳號，直接選擇課程、開課年級與授課老師就能造福學弟妹！'}
                 </p>
               </div>
               <button
@@ -1701,23 +1880,65 @@ export default function App() {
               <form onSubmit={handleAddReview} className="space-y-4">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    1. 選擇你修過的課程（含開課年級） *
+                    1. {isCourseLockedInReview ? '目前填寫的課程（已鎖定）' : '選擇你修過的課程 *'}
                   </label>
-                  <select
-                    value={reviewForm.courseId}
-                    onChange={(e) => handleReviewCourseChange(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white focus:outline-none focus:border-[#1b4332]"
-                    required
-                  >
-                    <option value="" disabled>
-                      -- 請選擇松山高中課程 --
-                    </option>
-                    {courses.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}（{c.grade}・{c.category}）
+
+                  {isCourseLockedInReview ? (
+                    (() => {
+                      const lockedCourse = courses.find((c) => c.id === reviewForm.courseId);
+                      const sameNameVariants = lockedCourse
+                        ? courses.filter(
+                            (c) =>
+                              normalizeCourseName(c.name) ===
+                              normalizeCourseName(lockedCourse.name)
+                          )
+                        : [];
+
+                      // 若同一門課有不同開課年級版本（如高一/高二），允許在同一門課內選擇年級版本，但不能切換到別門課
+                      if (sameNameVariants.length > 1) {
+                        return (
+                          <select
+                            value={reviewForm.courseId}
+                            onChange={(e) => handleReviewCourseChange(e.target.value)}
+                            className="w-full px-3.5 py-2.5 rounded-xl border border-[#52b788] text-sm bg-[#f4f9f6] font-bold text-[#1b4332] focus:outline-none"
+                          >
+                            {sameNameVariants.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}（{c.grade}・{c.category}）
+                              </option>
+                            ))}
+                          </select>
+                        );
+                      }
+
+                      return (
+                        <div className="w-full px-3.5 py-2.5 rounded-xl border border-[#b7e4c7] bg-[#f4f9f6] text-sm font-bold text-[#1b4332] flex items-center justify-between">
+                          <span>
+                            {lockedCourse
+                              ? `${lockedCourse.name}（${lockedCourse.grade}・${lockedCourse.category}）`
+                              : '已選定課程'}
+                          </span>
+                          <Lock className="w-3.5 h-3.5 text-[#2d6a4f] shrink-0" />
+                        </div>
+                      );
+                    })()
+                  ) : (
+                    <select
+                      value={reviewForm.courseId}
+                      onChange={(e) => handleReviewCourseChange(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white focus:outline-none focus:border-[#1b4332]"
+                      required
+                    >
+                      <option value="" disabled>
+                        -- 請選擇松山高中課程 --
                       </option>
-                    ))}
-                  </select>
+                      {courses.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}（{c.grade}・{c.category}）
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
 
                 {reviewForm.courseId && (
@@ -1816,7 +2037,7 @@ export default function App() {
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    修課心得與選課建議 *
+                    修課心得與選課建議 *（不限字數）
                   </label>
                   <textarea
                     rows={4}
@@ -1851,7 +2072,7 @@ export default function App() {
         </div>
       )}
 
-      {/* ================= 彈窗 2：新增一門松高課程（自動偵測並合併完全相同的課程） ================= */}
+      {/* ================= 彈窗 2：新增一門松高課程（簡介上限 150 字，重複課空一行附加合併） ================= */}
       {isAddCourseOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-5 my-8">
@@ -1859,7 +2080,7 @@ export default function App() {
               <div>
                 <h3 className="text-lg font-extrabold text-slate-900">新增松山高中課程</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  若課名、類別與年級完全相同，系統會自動合併老師名單不重複建檔！
+                  若課名、類別與年級相同，系統會自動合併老師並將新簡介空一行附在後方！
                 </p>
               </div>
               <button
@@ -1952,14 +2173,31 @@ export default function App() {
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                  課程簡介（選填）
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-bold text-slate-700">
+                    課程簡介（選填，上限 150 字）
+                  </label>
+                  <span
+                    className={`text-[11px] font-bold ${
+                      courseForm.description.length >= DESCRIPTION_MAX_LENGTH
+                        ? 'text-rose-600'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {courseForm.description.length} / {DESCRIPTION_MAX_LENGTH} 字
+                  </span>
+                </div>
                 <textarea
                   rows={3}
+                  maxLength={DESCRIPTION_MAX_LENGTH}
                   value={courseForm.description}
-                  onChange={(e) => setCourseForm({ ...courseForm, description: e.target.value })}
-                  placeholder="簡單介紹這門課的大綱或上課內容..."
+                  onChange={(e) =>
+                    setCourseForm({
+                      ...courseForm,
+                      description: e.target.value.slice(0, DESCRIPTION_MAX_LENGTH)
+                    })
+                  }
+                  placeholder="簡單介紹這門課的大綱或上課內容（限 150 字內）..."
                   className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#1b4332]"
                 />
               </div>
@@ -2003,7 +2241,7 @@ export default function App() {
               </button>
             </div>
             <p className="text-xs text-slate-500">
-              登入後可管理學期選項、一鍵合併重複課程、編輯課程資料或刪除不當留言。
+              登入後可查看錯誤回報、管理學期選項、整理合併的課程簡介或刪除不當留言。
             </p>
             <form onSubmit={handleAdminLogin} className="space-y-3">
               <input
@@ -2025,7 +2263,7 @@ export default function App() {
         </div>
       )}
 
-      {/* ================= 彈窗 4：管理員編輯課程資料 ================= */}
+      {/* ================= 彈窗 4：管理員編輯課程資料（簡介上限 150 字） ================= */}
       {editingCourse && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-5 my-8">
@@ -2033,7 +2271,7 @@ export default function App() {
               <div>
                 <h3 className="text-lg font-extrabold text-slate-900">管理員：編輯課程資訊</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  可直接修正課名，或用逗號一次補齊多位授課老師
+                  可手動整理合併後的課程簡介、修正課名或補齊授課老師名單
                 </p>
               </div>
               <button
@@ -2123,11 +2361,30 @@ export default function App() {
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">課程簡介</label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-bold text-slate-700">
+                    課程簡介（上限 150 字）
+                  </label>
+                  <span
+                    className={`text-[11px] font-bold ${
+                      editForm.description.length >= DESCRIPTION_MAX_LENGTH
+                        ? 'text-rose-600'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {editForm.description.length} / {DESCRIPTION_MAX_LENGTH} 字
+                  </span>
+                </div>
                 <textarea
-                  rows={3}
+                  rows={4}
+                  maxLength={DESCRIPTION_MAX_LENGTH}
                   value={editForm.description}
-                  onChange={(e) => setEditForm({ ...editForm, description: e.target.value })}
+                  onChange={(e) =>
+                    setEditForm({
+                      ...editForm,
+                      description: e.target.value.slice(0, DESCRIPTION_MAX_LENGTH)
+                    })
+                  }
                   className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#1b4332]"
                 />
               </div>
@@ -2220,6 +2477,217 @@ export default function App() {
                 className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
               >
                 完成
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= 彈窗 6：同學錯誤回報與問題建議 ================= */}
+      {isBugReportOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 space-y-4 my-8">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
+                  <Flag className="w-4 h-4 text-rose-600" />
+                  錯誤回報與網站建議
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  發現課程資訊有誤、重複建檔或操作異常嗎？歡迎直接回報給管理員！
+                </p>
+              </div>
+              <button
+                onClick={() => setIsBugReportOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitBugReport} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">回報類型</label>
+                <select
+                  value={bugForm.category}
+                  onChange={(e) => setBugForm({ ...bugForm, category: e.target.value })}
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white focus:outline-none focus:border-[#1b4332]"
+                >
+                  <option value="課程資訊有誤">課程資訊有誤（課名 / 老師 / 年級錯誤）</option>
+                  <option value="重複課程需整理">重複課程需後台整理合併</option>
+                  <option value="不當留言檢舉">不當留言或洗版檢舉</option>
+                  <option value="網頁功能異常">網頁功能異常 / Bug 回報</option>
+                  <option value="其他建議">其他功能許願與建議</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  相關課程名稱（選填）
+                </label>
+                <input
+                  type="text"
+                  value={bugForm.relatedCourse}
+                  onChange={(e) => setBugForm({ ...bugForm, relatedCourse: e.target.value })}
+                  placeholder="例如：日常心理學"
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#1b4332]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  問題詳細說明 *
+                </label>
+                <textarea
+                  rows={3}
+                  value={bugForm.description}
+                  onChange={(e) => setBugForm({ ...bugForm, description: e.target.value })}
+                  placeholder="請簡單說明需要修正的地方或遇到的狀況..."
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#1b4332]"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  署名 / 聯絡方式（選填，預設為匿名松高同學）
+                </label>
+                <input
+                  type="text"
+                  value={bugForm.contact}
+                  onChange={(e) => setBugForm({ ...bugForm, contact: e.target.value })}
+                  placeholder="例如：205 某同學"
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#1b4332]"
+                />
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsBugReportOpen(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmitting}
+                  className="px-4 py-2 rounded-xl bg-[#1b4332] hover:bg-[#2d6a4f] text-white text-xs font-bold flex items-center gap-1.5"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  {isSubmitting ? '傳送中...' : '送出回報'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= 彈窗 7：管理員後台錯誤回報收集箱 ================= */}
+      {isReportsAdminOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-2xl w-full p-6 shadow-2xl border border-slate-100 space-y-4 my-8">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
+                  <Flag className="w-4 h-4 text-orange-600" />
+                  管理員後台：錯誤回報與建議收集箱 ({bugReports.length})
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  同學回報的問題都會即時同步顯示在這裡，方便你隨時改進網站與課程資料
+                </p>
+              </div>
+              <button
+                onClick={() => setIsReportsAdminOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
+              {bugReports.length === 0 ? (
+                <div className="py-12 text-center text-sm text-slate-400">
+                  目前還沒有收到任何錯誤回報喔！
+                </div>
+              ) : (
+                bugReports.map((rep) => (
+                  <div
+                    key={rep.id}
+                    className={`p-4 rounded-2xl border transition space-y-2 ${
+                      rep.resolved
+                        ? 'bg-slate-50 border-slate-200 opacity-70'
+                        : 'bg-orange-50/40 border-orange-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                            rep.resolved
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-orange-100 text-orange-800'
+                          }`}
+                        >
+                          {rep.resolved ? '已處理' : '待處理'}
+                        </span>
+                        <span className="text-xs font-bold text-slate-800">{rep.category}</span>
+                        {rep.relatedCourse && (
+                          <span className="text-xs px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-600">
+                            課程：{rep.relatedCourse}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => handleToggleReportResolved(rep)}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 border transition ${
+                            rep.resolved
+                              ? 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                              : 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                          }`}
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>{rep.resolved ? '標為未處理' : '標記已解決'}</span>
+                        </button>
+                        <button
+                          onClick={() => handleDeleteReport(rep.id)}
+                          title="刪除此回報"
+                          className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-100 transition"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <p className="text-sm text-slate-700 whitespace-pre-line">{rep.description}</p>
+
+                    <div className="text-[11px] text-slate-400 flex items-center justify-between pt-1">
+                      <span>回報者：{rep.contact || '匿名松高同學'}</span>
+                      <span>
+                        {rep.createdAt
+                          ? new Date(rep.createdAt).toLocaleString('zh-TW', {
+                              month: 'numeric',
+                              day: 'numeric',
+                              hour: '2-digit',
+                              minute: '2-digit'
+                            })
+                          : ''}
+                      </span>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="pt-2 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setIsReportsAdminOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+              >
+                關閉視窗
               </button>
             </div>
           </div>
